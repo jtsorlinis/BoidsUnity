@@ -2,7 +2,6 @@ using UnityEngine;
 using UnityEngine.UI;
 using Unity.Collections;
 using Unity.Mathematics;
-using UnityEngine.Rendering;
 
 struct Boid
 {
@@ -485,13 +484,13 @@ public class Main2D : MonoBehaviour
       return;
     }
 
-    var readback = AsyncGPUReadback.Request(boidBuffer);
-    readback.WaitForCompletion();
-
-    // WebGPU seems to error on readbacks
-    if(!readback.hasError)
+    // WebGPU can only read back synchronously with JSPI (Unity 6.7+). A failed read leaves the array zeroed, and real
+    // boids never stop, so then the CPU carries on from its last state
+    var gpuBoids = new Boid[numBoids];
+    boidBuffer.GetData(gpuBoids);
+    if (math.any(gpuBoids[0].vel != 0))
     {
-      readback.GetData<Boid>().CopyTo(boids);
+      boids.CopyFrom(gpuBoids);
     }
   }
 
