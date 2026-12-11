@@ -79,6 +79,8 @@ jobs:
           buildMethod: NativeBuild.BuildFromCommandLine
           versioning: None
           cacheUnityInstallationOnMac: true
+          # game-ci only builds its v4 images (Ubuntu 24.04, Windows still Server 2022) for 6000.7 editors
+          containerRegistryImageVersion: 4
 
       - name: Zip
         run: |
