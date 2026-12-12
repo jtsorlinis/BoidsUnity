@@ -95,6 +95,18 @@ void MergedBehaviours(inout Boid boid, uint localID, uint firstCell, uint lastCe
     if (tiled) {
       uint j = start - tileStart;
       uint tileEnd = end - tileStart;
+      // Pairs leave only one masked neighbour per row. WebGPU was faster with four.
+#if defined(SHADER_API_D3D11) || defined(SHADER_API_DX12)
+      for (; j + 1 < tileEnd; j += 2) {
+        float4 o0 = tile[j];
+        float4 o1 = tile[j + 1];
+        AddNeighbour(boid.pos, o0.xy, o0.zw, center, close, avgVel, neighbours);
+        AddNeighbour(boid.pos, o1.xy, o1.zw, center, close, avgVel, neighbours);
+      }
+      bool hasTail = j < tileEnd;
+      float4 other = tile[hasTail ? j : 0];
+      AddNeighbour(boid.pos, hasTail ? other.xy : boid.pos, other.zw, center, close, avgVel, neighbours);
+#else
       for (; j + 3 < tileEnd; j += 4) {
         float4 o0 = tile[j];
         float4 o1 = tile[j + 1];
@@ -115,6 +127,7 @@ void MergedBehaviours(inout Boid boid, uint localID, uint firstCell, uint lastCe
       AddNeighbour(boid.pos, j < tileEnd ? o0.xy : boid.pos, o0.zw, center, close, avgVel, neighbours);
       AddNeighbour(boid.pos, j + 1 < tileEnd ? o1.xy : boid.pos, o1.zw, center, close, avgVel, neighbours);
       AddNeighbour(boid.pos, j + 2 < tileEnd ? o2.xy : boid.pos, o2.zw, center, close, avgVel, neighbours);
+#endif
     } else {
       uint j = start;
       for (; j + 3 < end; j += 4) {
