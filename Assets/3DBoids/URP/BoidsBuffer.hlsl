@@ -10,6 +10,7 @@ StructuredBuffer<float3> meshPositions;
 StructuredBuffer<float3> meshNormals;
 StructuredBuffer<Boid> boids;
 int vertCount;
+uint firstBird;
 
 void rotate3D(inout float3 v, float3 vel) {
     float pitch = atan2(vel.y, length(vel.xz)) - HALF_PI;
@@ -35,6 +36,9 @@ void BoidVert_float(uint vertexID, float _scale, out float3 v, out float3 n) {
     static const float tuckBack = 0.3;
     static const float tuckIn = 0.55;
 
+#ifndef BATCHED_SHADOWS
+    vertexID += firstBird * 9;
+#endif
     uint instanceID = vertexID / 9;
     uint corner = vertexID - instanceID * 9;
     Boid boid = boids[instanceID];
@@ -93,4 +97,9 @@ void BoidVert_float(uint vertexID, float _scale, out float3 v, out float3 n) {
     n = dot(normal, viewDir) < 0 ? -normal : normal;
 }
 #endif
+
+void BoidNormal_float(float3 positionWS, out float3 n) {
+    n = normalize(cross(ddx(positionWS), ddy(positionWS)));
+    n = dot(n, _WorldSpaceCameraPos - positionWS) < 0 ? -n : n;
+}
 #endif
