@@ -62,7 +62,11 @@ void BoidVert_float(uint vertexID, float _scale, out float3 v, out float3 n) {
     float3 pos = forward * (0.5 - back) + side * (outward * reach) + up * (abs(outward) * lift);
     v = (pos * _scale) + boid.pos;
 
+#ifdef BATCHED_SHADOWS
+    float tilt = shape.z * (corner < 6 ? wingLift : -wingLift);
+#else
     float tilt = corner < 3 ? 0 : (corner < 6 ? wingLift : -wingLift);
+#endif
     float3 normal = up * sqrt(1 - tilt * tilt) - side * tilt;
 #if SHADERPASS == SHADERPASS_SHADOWCASTER
     float3 viewDir = UNITY_MATRIX_V[2].xyz;

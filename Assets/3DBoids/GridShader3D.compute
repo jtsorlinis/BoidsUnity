@@ -3,34 +3,20 @@
 // Each prefix sum group covers 4 rows of blockSize cells, so loads and stores stay coalesced
 #define blockCells (blockSize * 4)
 
-struct Boid {
-  float3 pos;
-  float3 vel;
-};
+#define BOIDS_3D
+#define GRID_SORT
+#include "../BoidGrid.hlsl"
 
-StructuredBuffer<Boid> boids;
 RWStructuredBuffer<uint> sortedIndices;
-RWStructuredBuffer<uint2> gridBuffer;
 RWStructuredBuffer<uint> gridOffsetBuffer;
 RWStructuredBuffer<uint> gridOffsetBufferIn;
 RWStructuredBuffer<uint> gridSumsBuffer;
 StructuredBuffer<uint> gridSumsBufferIn;
 
-float gridInverseCellSize;
-uint gridDimX;
-uint gridDimY;
-uint gridDimZ;
 uint gridTotalCells;
 uint blocks;
 uint numBoids;
 uint boidStride;
-
-uint getGridID(Boid boid) {
-  int boidX = (int)floor(boid.pos.x * gridInverseCellSize * 2) + (int)(gridDimX / 2);
-  int boidY = (int)floor(boid.pos.y * gridInverseCellSize) + (int)(gridDimY / 2);
-  int boidZ = (int)floor(boid.pos.z * gridInverseCellSize) + (int)(gridDimZ / 2);
-  return (gridDimY * gridDimX * boidZ) + (gridDimX * boidY) + boidX;
-}
 
 uint getBoidIndex(uint3 id) {
   return id.y * boidStride + id.x;
@@ -51,7 +37,7 @@ void UpdateGrid(uint3 id : SV_DispatchThreadID) {
   uint cell = getGridID(boids[i]);
   uint rank;
   InterlockedAdd(gridOffsetBuffer[cell], 1, rank);
-  gridBuffer[i] = uint2(cell, rank);
+  gridBuffer[i] = PackSlot(cell, rank);
 }
 
 #pragma kernel ClearGrid // ID 1
@@ -180,6 +166,24 @@ void RearrangeBoids(uint3 id : SV_DispatchThreadID) {
     return;
   }
   
-  uint2 slot = gridBuffer[i];
+  uint2 slot = UnpackSlot(i);
   sortedIndices[gridOffsetBuffer[slot.x] + slot.y] = i;
+}
+
+RWByteAddressBuffer shadowArgs;
+uint shadowSlices;
+uint shadowArgStride;
+uint birdsPerBatch;
+
+#pragma kernel BuildShadowArgs
+[numthreads(32, 1, 1)]
+void BuildShadowArgs(uint slice : SV_DispatchThreadID) {
+  if (slice >= shadowSlices) return;
+  uint planeSize = gridDimX * gridDimY;
+  uint first = gridOffsetBuffer[(slice * gridDimZ / shadowSlices) * planeSize];
+  uint end = numBoids;
+  if (slice + 1 < shadowSlices) {
+    end = gridOffsetBuffer[((slice + 1) * gridDimZ / shadowSlices) * planeSize];
+  }
+  shadowArgs.Store(slice * shadowArgStride + 4, (end - first + birdsPerBatch - 1) / birdsPerBatch);
 }

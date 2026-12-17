@@ -3,32 +3,19 @@
 // Each prefix sum group covers 4 rows of blockSize cells, so loads and stores stay coalesced
 #define blockCells (blockSize * 4)
 
-struct Boid {
-  float2 pos;
-  float2 vel;
-};
+#define GRID_SORT
+#include "../BoidGrid.hlsl"
 
-StructuredBuffer<Boid> boids;
 RWStructuredBuffer<uint> sortedIndices;
-RWStructuredBuffer<uint2> gridBuffer;
 RWStructuredBuffer<uint> gridOffsetBuffer;
 RWStructuredBuffer<uint> gridOffsetBufferIn;
 RWStructuredBuffer<uint> gridSumsBuffer;
 StructuredBuffer<uint> gridSumsBufferIn;
 
-float gridInverseCellSize;
-uint gridDimY;
-uint gridDimX;
 uint gridTotalCells;
 uint blocks;
 uint numBoids;
 uint boidStride;
-
-uint getGridID(Boid boid) {
-  int x = (int)floor(boid.pos.x * gridInverseCellSize * 2) + (int)(gridDimX / 2);
-  int y = (int)floor(boid.pos.y * gridInverseCellSize) + (int)(gridDimY / 2);
-  return (gridDimX * y) + x;
-}
 
 uint getBoidIndex(uint3 id) {
   return id.y * boidStride + id.x;
@@ -49,7 +36,7 @@ void UpdateGrid(uint3 id : SV_DispatchThreadID) {
   uint cell = getGridID(boids[i]);
   uint rank;
   InterlockedAdd(gridOffsetBuffer[cell], 1, rank);
-  gridBuffer[i] = uint2(cell, rank);
+  gridBuffer[i] = PackSlot(cell, rank);
 }
 
 #pragma kernel ClearGrid // ID 1
@@ -178,6 +165,6 @@ void RearrangeBoids(uint3 id : SV_DispatchThreadID) {
     return;
   }
   
-  uint2 slot = gridBuffer[i];
+  uint2 slot = UnpackSlot(i);
   sortedIndices[gridOffsetBuffer[slot.x] + slot.y] = i;
 }

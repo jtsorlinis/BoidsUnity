@@ -18,6 +18,8 @@ public class Main3D : MonoBehaviour
   const int searchBlockSize = 64;
   // A bird is a body and two wings, see BoidsBuffer.hlsl
   const int birdVertices = 9;
+  const int birdsPerBatch = 256;
+  const int shadowSlices = 16;
 
   [Header("Performance")]
   bool useGpu = false;
@@ -48,6 +50,10 @@ public class Main3D : MonoBehaviour
   RenderParams rp;
   Mesh triangleMesh;
   GraphicsBuffer meshPositions, meshNormals;
+  Material shadowMaterial;
+  GraphicsBuffer shadowIndices, shadowArgs;
+  Bounds[] shadowBounds;
+  int buildShadowArgsKernel;
   [SerializeField] Transform floorPlane;
 
   float spaceBounds;
@@ -194,7 +200,7 @@ public class Main3D : MonoBehaviour
     rp.matProps.SetBuffer("meshNormals", meshNormals);
     rp.matProps.SetInteger("vertCount", vertCount);
 
-    gridBuffer = new ComputeBuffer(numBoids, 8);
+    gridBuffer = new ComputeBuffer(numBoids, sizeof(uint));
     sortedIndexBuffer = new ComputeBuffer(numBoids, 4);
     gridOffsetBuffer = new ComputeBuffer(gridTotalCells, 4);
     gridOffsetBufferIn = new ComputeBuffer(gridTotalCells, 4);
@@ -234,6 +240,11 @@ public class Main3D : MonoBehaviour
     boidComputeShader.SetInt("gridDimY", gridDimY);
     boidComputeShader.SetInt("gridDimX", gridDimX);
     boidComputeShader.SetInt("gridDimZ", gridDimZ);
+    // Small flocks and CPU mode keep the single draw for both passes.
+    if (numBoids > cpuLimit && SystemInfo.supportsIndirectArgumentsBuffer)
+    {
+      SetupBirdShadows();
+    }
     BindBoidBuffers();
     gridDirty = true;
   }
@@ -299,8 +310,74 @@ public class Main3D : MonoBehaviour
       boidBuffer.SetData(boids);
     }
 
-    rp.material = birds ? birdMaterial : boidMaterial;
-    Graphics.RenderPrimitives(rp, MeshTopology.Triangles, numBoids * (birds ? birdVertices : triangleMesh.vertexCount));
+    var draw = rp;
+    draw.material = birds ? birdMaterial : boidMaterial;
+    if (birds && useGpu && shadowArgs != null)
+    {
+      DrawBirdShadows();
+      draw.shadowCastingMode = ShadowCastingMode.Off;
+    }
+    Graphics.RenderPrimitives(draw, MeshTopology.Triangles, numBoids * (birds ? birdVertices : triangleMesh.vertexCount));
+  }
+
+  void SetupBirdShadows()
+  {
+    shadowMaterial = new Material(Resources.Load<Shader>("BirdShadows"));
+    // The visible mesh needs separate normals at each wing root. The
+    // shadow mesh can share both roots, shading seven vertices per bird.
+    int[] corners = { 0, 1, 2, 3, 4, 5, 3, 4, 8 };
+    var indices = new ushort[birdsPerBatch * birdVertices];
+    for (int i = 0; i < indices.Length; i++)
+    {
+      indices[i] = (ushort)(i / birdVertices * birdVertices + corners[i % birdVertices]);
+    }
+    shadowIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, indices.Length, sizeof(ushort));
+    shadowIndices.SetData(indices);
+
+    shadowBounds = new Bounds[shadowSlices];
+    var args = new GraphicsBuffer.IndirectDrawIndexedArgs[shadowSlices];
+    // Sorting precedes movement. Allow a full step after limiting speed
+    // and steering, plus the reach of the wings.
+    float dt = Time.maximumDeltaTime;
+    float scale = boidMaterial.GetFloat("_Scale");
+    float padding = (maxSpeed + turnSpeed * dt) * dt + Mathf.Abs(scale);
+    for (int i = 0; i < shadowSlices; i++)
+    {
+      args[i].indexCountPerInstance = (uint)indices.Length;
+      float z0 = (i * gridDimZ / shadowSlices - gridDimZ / 2) * gridCellSize;
+      float z1 = ((i + 1) * gridDimZ / shadowSlices - gridDimZ / 2) * gridCellSize;
+      shadowBounds[i] = new Bounds(new Vector3(0, 0, (z0 + z1) * 0.5f),
+        new Vector3(rp.worldBounds.size.x, rp.worldBounds.size.y, z1 - z0 + 2 * padding));
+    }
+    shadowArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+      shadowSlices, GraphicsBuffer.IndirectDrawIndexedArgs.size);
+    shadowArgs.SetData(args);
+    buildShadowArgsKernel = gridShader.FindKernel("BuildShadowArgs");
+    gridShader.SetBuffer(buildShadowArgsKernel, "shadowArgs", shadowArgs);
+    gridShader.SetBuffer(buildShadowArgsKernel, "gridOffsetBuffer", gridOffsetBuffer);
+    gridShader.SetInt("shadowSlices", shadowSlices);
+    gridShader.SetInt("shadowArgStride", shadowArgs.stride);
+    gridShader.SetInt("birdsPerBatch", birdsPerBatch);
+    rp.matProps.SetFloat("_Scale", scale);
+    rp.matProps.SetBuffer("gridOffsets", gridOffsetBuffer);
+    rp.matProps.SetInteger("numBoids", numBoids);
+    rp.matProps.SetInteger("birdsPerBatch", birdsPerBatch);
+  }
+
+  void DrawBirdShadows()
+  {
+    gridShader.Dispatch(buildShadowArgsKernel, 1, 1, 1);
+    var draw = rp;
+    draw.material = shadowMaterial;
+    draw.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+    int planeSize = gridDimX * gridDimY;
+    for (int i = 0; i < shadowSlices; i++)
+    {
+      draw.worldBounds = shadowBounds[i];
+      draw.matProps.SetInteger("firstCell", i * gridDimZ / shadowSlices * planeSize);
+      draw.matProps.SetInteger("endCell", i + 1 == shadowSlices ? 0 : (i + 1) * gridDimZ / shadowSlices * planeSize);
+      Graphics.RenderPrimitivesIndexedIndirect(draw, MeshTopology.Triangles, shadowIndices, shadowArgs, 1, i);
+    }
   }
 
   // UpdateBoids reads boidBuffer (through sortedIndices) and writes the next boids to boidBufferOut in grid order,
@@ -314,6 +391,7 @@ public class Main3D : MonoBehaviour
   void BindBoidBuffers()
   {
     gridShader.SetBuffer(updateGridKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(rearrangeBoidsKernel, "boids", boidBuffer);
     boidComputeShader.SetBuffer(updateBoidsKernel, "boidsIn", boidBuffer);
     boidComputeShader.SetBuffer(updateBoidsKernel, "boidsOut", boidBufferOut);
     rp.matProps.SetBuffer("boids", boidBuffer);
@@ -486,6 +564,10 @@ public class Main3D : MonoBehaviour
     gridSumsBuffer.Release();
     meshPositions.Release();
     meshNormals.Release();
+    shadowIndices?.Release();
+    shadowArgs?.Release();
+    shadowIndices = shadowArgs = null;
+    Destroy(shadowMaterial);
     Destroy(birdMaterial);
   }
 }

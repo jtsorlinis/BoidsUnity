@@ -14,7 +14,7 @@ public class Main2D : MonoBehaviour
   // Grid cells per prefix sum group, the shader's blockCells
   const int blockCells = 1024;
   const int boidBlockSize = 256;
-  const int searchBlockSize = 128;
+  const int searchBlockSize = 64;
   const int clearBlockSize = 8;
 
   [Header("Performance")]
@@ -180,7 +180,7 @@ public class Main2D : MonoBehaviour
 
     CreateRasterTarget();
 
-    gridBuffer = new ComputeBuffer(numBoids, 8);
+    gridBuffer = new ComputeBuffer(numBoids, sizeof(uint));
     sortedIndexBuffer = new ComputeBuffer(numBoids, 4);
     gridOffsetBuffer = new ComputeBuffer(gridTotalCells, 4);
     gridOffsetBufferIn = new ComputeBuffer(gridTotalCells, 4);
@@ -302,6 +302,7 @@ public class Main2D : MonoBehaviour
   void BindBoidBuffers()
   {
     gridShader.SetBuffer(updateGridKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(rearrangeBoidsKernel, "boids", boidBuffer);
     boidShader.SetBuffer(updateBoidsKernel, "boidsIn", boidBuffer);
     boidShader.SetBuffer(updateBoidsKernel, "boidsOut", boidBufferOut);
     rasterShader.SetBuffer(rasterizeBoidsKernel, "boids", boidBuffer);

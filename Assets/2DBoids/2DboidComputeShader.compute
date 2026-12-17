@@ -1,11 +1,7 @@
 #define boidBlockSize 256
 
 #include "BoidRaster.hlsl"
-
-struct Boid {
-  float2 pos;
-  float2 vel;
-};
+#include "../BoidGrid.hlsl"
 
 StructuredBuffer<Boid> boidsIn;
 RWStructuredBuffer<Boid> boidsOut;
@@ -27,23 +23,12 @@ uniform float yBound;
 StructuredBuffer<uint> gridOffsetBuffer;
 StructuredBuffer<uint> sortedIndices;
 RWStructuredBuffer<uint> gridOffsetBufferIn;
-RWStructuredBuffer<uint2> gridBuffer;
-float gridInverseCellSize;
-uint gridDimY;
-uint gridDimX;
-
-uint getGridID(Boid boid) {
-  int x = (int)floor(boid.pos.x * gridInverseCellSize * 2) + (int)(gridDimX / 2);
-  int y = (int)floor(boid.pos.y * gridInverseCellSize) + (int)(gridDimY / 2);
-  return (gridDimX * y) + x;
-}
 
 uint getBoidIndex(uint3 id) {
   return id.y * boidStride + id.x;
 }
 
-#define searchBlockSize 128
-#define tileSize 256
+#define tileSize 192
 #define stagePasses ((tileSize + searchBlockSize - 1) / searchBlockSize)
 groupshared float4 tile[tileSize];
 uniform uint updateGroupsX;
@@ -61,13 +46,14 @@ void AddNeighbour(float2 pos, float2 otherPos, float2 otherVel, inout float2 cen
   }
 }
 
-void MergedBehaviours(inout Boid boid, uint localID, uint firstCell, uint lastCell) {
+void MergedBehaviours(inout Boid boid, uint localID) {
   float2 center = 0;
   float2 close = 0;
   float2 avgVel = 0;
   uint neighbours = 0;
 
   uint cell = getGridID(boid);
+  ShareCellRange(cell, localID);
 
   // Loop Around Own Cell
   [loop]
@@ -79,7 +65,9 @@ void MergedBehaviours(inout Boid boid, uint localID, uint firstCell, uint lastCe
     uint tileCount = gridOffsetBuffer[lastCell + row + 3] - tileStart;
     bool tiled = tileCount <= tileSize;
 
-    GroupMemoryBarrierWithGroupSync();
+    if (i != -1) {
+      GroupMemoryBarrierWithGroupSync();
+    }
     if (tiled) {
       [loop]
       for (uint s = 0; s < stagePasses; s++) {
@@ -168,10 +156,8 @@ void UpdateBoids(uint3 groupID : SV_GroupID, uint localID : SV_GroupIndex) {
   uint last = min(first + searchBlockSize, numBoids) - 1;
   uint i = first + localID;
   Boid boid = boidsIn[sortedIndices[min(i, last)]];
-  uint firstCell = getGridID(boidsIn[sortedIndices[first]]);
-  uint lastCell = getGridID(boidsIn[sortedIndices[last]]);
 
-  MergedBehaviours(boid, localID, firstCell, lastCell);
+  MergedBehaviours(boid, localID);
   LimitSpeed(boid);
   KeepInBounds(boid);
 
@@ -183,7 +169,7 @@ void UpdateBoids(uint3 groupID : SV_GroupID, uint localID : SV_GroupIndex) {
     uint cell = getGridID(boid);
     uint rank;
     InterlockedAdd(gridOffsetBufferIn[cell], 1, rank);
-    gridBuffer[i] = uint2(cell, rank);
+    gridBuffer[i] = PackSlot(cell, rank);
 
     // Drawing here saves a separate pass over every boid
     RasterizeBoid(boid.pos, boid.vel);
