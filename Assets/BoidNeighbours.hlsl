@@ -2,6 +2,7 @@
 // so threads with overlapping search ranges can share one tile.
 #ifdef BOIDS_3D
 typedef float3 BoidVector;
+// As big as it goes: past 5,376 bytes of groupshared memory, an RTX 4070 slows down
 #define tileSize 222
 static const int zRadius = 1;
 #else
