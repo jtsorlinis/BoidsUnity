@@ -16,10 +16,10 @@ public class Main3D : MonoBehaviour
   const int blockCells = 1024;
   const int boidBlockSize = 256;
   const int searchBlockSize = 64;
-  // A bird is a body and two wings, see BoidsBuffer.hlsl
-  const int birdVertices = 9;
+  // A bird is a body and two wings, see BirdShape.hlsl
+  const int trianglesPerBird = 3;
   const int birdsPerBatch = 256;
-  const int birdsPerDraw = 1 << 18;
+  const int trianglesPerDraw = 1 << 20;
   const int shadowSlices = 16;
 
   [Header("Performance")]
@@ -54,8 +54,11 @@ public class Main3D : MonoBehaviour
   Material shadowMaterial;
   GraphicsBuffer shadowIndices, shadowArgs;
   Bounds[] shadowBounds;
-  Mesh birdMesh;
   int buildShadowArgsKernel;
+  Mesh triangleBatch;
+  GraphicsBuffer birdArgs;
+  ComputeBuffer triangleCount;
+  int cullBirdsKernel, buildBirdArgsKernel;
   [SerializeField] Transform floorPlane;
 
   float spaceBounds;
@@ -127,6 +130,7 @@ public class Main3D : MonoBehaviour
     scanSumsKernel = gridShader.FindKernel("ScanSums");
     prefixSumKernel = gridShader.FindKernel("PrefixSum");
     rearrangeBoidsKernel = gridShader.FindKernel("RearrangeBoids");
+    cullBirdsKernel = gridShader.FindKernel("CullBirds");
 
     (boidGroupsX, boidGroupsY) = DispatchGroups(boidBlockSize);
     boidComputeShader.SetInt("boidStride", boidGroupsX * boidBlockSize);
@@ -318,15 +322,16 @@ public class Main3D : MonoBehaviour
     {
       DrawBirdShadows();
       draw.shadowCastingMode = ShadowCastingMode.Off;
-      for (int i = 0; i * birdsPerDraw < numBoids; i++)
+      draw.matProps.SetInteger("culled", 1);
+      for (int i = 0; i < birdArgs.count; i++)
       {
-        draw.matProps.SetInteger("firstBird", i * birdsPerDraw);
-        Graphics.RenderMesh(draw, birdMesh, (i + 1) * birdsPerDraw < numBoids ? 0 : 1, Matrix4x4.identity);
+        draw.matProps.SetInteger("firstTriangle", i * trianglesPerDraw);
+        Graphics.RenderMeshIndirect(draw, triangleBatch, birdArgs, 1, i);
       }
       return;
     }
-    draw.matProps.SetInteger("firstBird", 0);
-    Graphics.RenderPrimitives(draw, MeshTopology.Triangles, numBoids * (birds ? birdVertices : triangleMesh.vertexCount));
+    draw.matProps.SetInteger("culled", 0);
+    Graphics.RenderPrimitives(draw, MeshTopology.Triangles, numBoids * (birds ? trianglesPerBird * 3 : triangleMesh.vertexCount));
   }
 
   void SetupBirdDraws()
@@ -334,10 +339,10 @@ public class Main3D : MonoBehaviour
     shadowMaterial = new Material(Resources.Load<Shader>("BirdShadows"));
     // Both wing roots are shared, shading seven vertices per bird.
     int[] corners = { 0, 1, 2, 3, 4, 5, 3, 4, 8 };
-    var indices = new ushort[birdsPerBatch * birdVertices];
+    var indices = new ushort[birdsPerBatch * corners.Length];
     for (int i = 0; i < indices.Length; i++)
     {
-      indices[i] = (ushort)(i / birdVertices * birdVertices + corners[i % birdVertices]);
+      indices[i] = (ushort)(i / corners.Length * corners.Length + corners[i % corners.Length]);
     }
     shadowIndices = new GraphicsBuffer(GraphicsBuffer.Target.Index, indices.Length, sizeof(ushort));
     shadowIndices.SetData(indices);
@@ -361,23 +366,39 @@ public class Main3D : MonoBehaviour
       shadowSlices, GraphicsBuffer.IndirectDrawIndexedArgs.size);
     shadowArgs.SetData(args);
 
-    int perDraw = Mathf.Min(numBoids, birdsPerDraw);
-    var meshIndices = new uint[perDraw * birdVertices];
+    // A mesh of loose triangles: the vertex shader looks up which bird each one belongs to
+    var meshIndices = new uint[Mathf.Min(numBoids * trianglesPerBird, trianglesPerDraw) * 3];
     for (int i = 0; i < meshIndices.Length; i++)
     {
-      meshIndices[i] = (uint)(i / birdVertices * birdVertices + corners[i % birdVertices]);
+      meshIndices[i] = (uint)i;
     }
     var flags = MeshUpdateFlags.DontRecalculateBounds | MeshUpdateFlags.DontValidateIndices;
-    birdMesh = new Mesh();
-    birdMesh.SetVertexBufferParams(meshIndices.Length,
+    triangleBatch = new Mesh();
+    triangleBatch.SetVertexBufferParams(meshIndices.Length,
       new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.UNorm8, 4));
-    birdMesh.SetIndexBufferParams(meshIndices.Length, IndexFormat.UInt32);
-    birdMesh.SetIndexBufferData(meshIndices, 0, 0, meshIndices.Length, flags);
-    birdMesh.subMeshCount = 2;
-    birdMesh.SetSubMesh(0, new SubMeshDescriptor(0, meshIndices.Length), flags);
-    birdMesh.SetSubMesh(1, new SubMeshDescriptor(0, (numBoids - (numBoids - 1) / perDraw * perDraw) * birdVertices), flags);
-    birdMesh.bounds = rp.worldBounds;
-    birdMesh.UploadMeshData(true);
+    triangleBatch.SetIndexBufferParams(meshIndices.Length, IndexFormat.UInt32);
+    triangleBatch.SetIndexBufferData(meshIndices, 0, 0, meshIndices.Length, flags);
+    triangleBatch.subMeshCount = 1;
+    triangleBatch.SetSubMesh(0, new SubMeshDescriptor(0, meshIndices.Length), flags);
+    triangleBatch.bounds = rp.worldBounds;
+    triangleBatch.UploadMeshData(true);
+
+    var draws = new GraphicsBuffer.IndirectDrawIndexedArgs[(numBoids * trianglesPerBird - 1) / trianglesPerDraw + 1];
+    System.Array.Fill(draws, new GraphicsBuffer.IndirectDrawIndexedArgs { instanceCount = 1 });
+    birdArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
+      draws.Length, GraphicsBuffer.IndirectDrawIndexedArgs.size);
+    birdArgs.SetData(draws);
+    triangleCount = new ComputeBuffer(1, 4);
+    triangleCount.SetData(new uint[1]);
+
+    buildBirdArgsKernel = gridShader.FindKernel("BuildBirdArgs");
+    gridShader.SetBuffer(cullBirdsKernel, "triangleCount", triangleCount);
+    gridShader.SetBuffer(buildBirdArgsKernel, "triangleCount", triangleCount);
+    gridShader.SetBuffer(buildBirdArgsKernel, "birdArgs", birdArgs);
+    gridShader.SetInt("birdDraws", birdArgs.count);
+    gridShader.SetInt("birdArgStride", birdArgs.stride);
+    gridShader.SetInt("trianglesPerDraw", trianglesPerDraw);
+    gridShader.SetFloat("birdScale", scale);
 
     buildShadowArgsKernel = gridShader.FindKernel("BuildShadowArgs");
     gridShader.SetBuffer(buildShadowArgsKernel, "shadowArgs", shadowArgs);
@@ -389,6 +410,32 @@ public class Main3D : MonoBehaviour
     rp.matProps.SetBuffer("gridOffsets", gridOffsetBuffer);
     rp.matProps.SetInteger("numBoids", numBoids);
     rp.matProps.SetInteger("birdsPerBatch", birdsPerBatch);
+  }
+
+  void OnEnable()
+  {
+    RenderPipelineManager.beginCameraRendering += CullBirds;
+  }
+
+  void OnDisable()
+  {
+    RenderPipelineManager.beginCameraRendering -= CullBirds;
+  }
+
+  // Most birds are smaller than a pixel: list the triangles that cover a pixel centre in the view about to be drawn
+  void CullBirds(ScriptableRenderContext context, Camera cam)
+  {
+    if (!birds || !useGpu || birdArgs == null)
+    {
+      return;
+    }
+    var half = new Vector3(cam.pixelWidth * 0.5f, cam.pixelHeight * 0.5f, 1);
+    var toPixels = Matrix4x4.Translate(new Vector3(half.x, half.y, 0)) * Matrix4x4.Scale(half);
+    gridShader.SetMatrix("worldToPixel", toPixels * cam.projectionMatrix * cam.worldToCameraMatrix);
+    gridShader.SetVector("viewSize", new Vector2(cam.pixelWidth, cam.pixelHeight));
+    gridShader.SetFloat("nearPlane", cam.orthographic ? 0 : cam.nearClipPlane);
+    gridShader.Dispatch(cullBirdsKernel, boidGroupsX, boidGroupsY, 1);
+    gridShader.Dispatch(buildBirdArgsKernel, 1, 1, 1);
   }
 
   void DrawBirdShadows()
@@ -422,6 +469,10 @@ public class Main3D : MonoBehaviour
     boidComputeShader.SetBuffer(updateBoidsKernel, "boidsIn", boidBuffer);
     boidComputeShader.SetBuffer(updateBoidsKernel, "boidsOut", boidBufferOut);
     rp.matProps.SetBuffer("boids", boidBuffer);
+    // Free until the next step, so the visible triangles go there
+    gridShader.SetBuffer(cullBirdsKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(cullBirdsKernel, "triangles", boidBufferOut);
+    rp.matProps.SetBuffer("triangles", boidBufferOut);
   }
 
   float3 Pull(Boid3D boid, float deltaTime)
@@ -594,9 +645,12 @@ public class Main3D : MonoBehaviour
     meshNormals.Release();
     shadowIndices?.Release();
     shadowArgs?.Release();
-    shadowIndices = shadowArgs = null;
+    birdArgs?.Release();
+    triangleCount?.Release();
+    shadowIndices = shadowArgs = birdArgs = null;
+    triangleCount = null;
     Destroy(shadowMaterial);
-    Destroy(birdMesh);
+    Destroy(triangleBatch);
     Destroy(birdMaterial);
   }
 }

@@ -187,3 +187,97 @@ void BuildShadowArgs(uint slice : SV_DispatchThreadID) {
   }
   shadowArgs.Store(slice * shadowArgStride + 4, (end - first + birdsPerBatch - 1) / birdsPerBatch);
 }
+
+#include "BirdShape.hlsl"
+
+RWStructuredBuffer<TriangleSlots> triangles;
+RWStructuredBuffer<uint> triangleCount;
+RWByteAddressBuffer birdArgs;
+uint birdDraws;
+uint birdArgStride;
+uint trianglesPerDraw;
+float4x4 worldToPixel;
+float2 viewSize;
+float nearPlane;
+float birdScale;
+static const float snap = 1.0 / 128;
+
+bool CoversPixel(float3 c0, float3 c1, float3 c2) {
+  float2 p0 = c0.xy / c0.z;
+  float2 p1 = c1.xy / c1.z;
+  float2 p2 = c2.xy / c2.z;
+  float2 lo = min(p0, min(p1, p2));
+  float2 hi = max(p0, max(p1, p2));
+  float2 first = max(ceil(lo - 0.5 - snap), 0);
+  float2 last = min(floor(hi - 0.5 + snap), viewSize - 1);
+  float2 a = p0 - first - 0.5;
+  float2 b = p1 - first - 0.5;
+  float2 c = p2 - first - 0.5;
+  float3 sides = float3(a.x * b.y - a.y * b.x, b.x * c.y - b.y * c.x, c.x * a.y - c.y * a.x);
+  float slack = snap * 2 * dot(hi - lo, 1);
+  bool surrounds = !(any(sides < -slack) && any(sides > slack));
+  bool covers = all(first <= last) && (any(first < last) || surrounds);
+  float nearest = min(c0.z, min(c1.z, c2.z));
+  float farthest = max(c0.z, max(c1.z, c2.z));
+  return nearest > nearPlane ? covers : farthest > nearPlane;
+}
+
+groupshared uint groupTriangles;
+groupshared uint groupFirst;
+
+#pragma kernel CullBirds
+[numthreads(boidBlockSize, 1, 1)]
+void CullBirds(uint3 id : SV_DispatchThreadID, uint localID : SV_GroupIndex) {
+  uint i = getBoidIndex(id);
+  uint visible = 0;
+  uint t;
+  if (i < numBoids) {
+    Boid bird = boids[i];
+    BirdPose pose = GetBirdPose(bird.pos, bird.vel);
+    float3 corners[9];
+    [unroll]
+    for (uint corner = 0; corner < 9; corner++) {
+      corners[corner] = mul(worldToPixel, float4(BirdCorner(pose, corner) * birdScale + bird.pos, 1)).xyw;
+    }
+    [unroll]
+    for (t = 0; t < 3; t++) {
+      if (CoversPixel(corners[t * 3], corners[t * 3 + 1], corners[t * 3 + 2])) {
+        visible |= 1u << t;
+      }
+    }
+  }
+
+  if (localID == 0) groupTriangles = 0;
+  GroupMemoryBarrierWithGroupSync();
+  uint slot = 0;
+  if (visible) {
+    InterlockedAdd(groupTriangles, countbits(visible), slot);
+  }
+  GroupMemoryBarrierWithGroupSync();
+  if (localID == 0) {
+    uint first;
+    InterlockedAdd(triangleCount[0], groupTriangles, first);
+    groupFirst = first;
+  }
+  GroupMemoryBarrierWithGroupSync();
+  slot += groupFirst;
+  [unroll]
+  for (t = 0; t < 3; t++) {
+    if (visible & (1u << t)) {
+      triangles[slot / 6].ids[slot % 6] = i * 3 + t;
+      slot++;
+    }
+  }
+}
+
+#pragma kernel BuildBirdArgs
+[numthreads(1, 1, 1)]
+void BuildBirdArgs() {
+  uint left = triangleCount[0];
+  triangleCount[0] = 0;
+  for (uint i = 0; i < birdDraws; i++) {
+    uint count = min(left, trianglesPerDraw);
+    birdArgs.Store(i * birdArgStride, count * 3);
+    left -= count;
+  }
+}
