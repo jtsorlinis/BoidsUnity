@@ -52,12 +52,4 @@ uint2 UnpackSlot(uint i) {
 }
 #else
 #define searchBlockSize 64
-groupshared uint firstCell;
-groupshared uint lastCell;
-
-void ShareCellRange(uint cell, uint localID) {
-  if (localID == 0) firstCell = cell;
-  if (localID == searchBlockSize - 1) lastCell = cell;
-  GroupMemoryBarrierWithGroupSync();
-}
 #endif

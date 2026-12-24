@@ -362,11 +362,17 @@ public class Main2D : MonoBehaviour
     shader.SetFloat("cameraAspect", cam.aspect);
   }
 
+  float2 Pull(Boid boid, float deltaTime)
+  {
+    float alignment = alignmentFactor * deltaTime;
+    float cohesion = cohesionFactor * deltaTime * (1 - alignment);
+    return boid.vel * alignment + boid.pos * cohesion;
+  }
+
   void MergedBehaviours(ref Boid boid, float deltaTime)
   {
-    float2 center = float2.zero;
+    float2 pull = float2.zero;
     float2 close = float2.zero;
-    float2 avgVel = float2.zero;
     int neighbours = 0;
 
     int gridCell = GetGridID(boid);
@@ -380,26 +386,21 @@ public class Main2D : MonoBehaviour
         Boid other = boidsTemp[i];
         var diff = boid.pos - other.pos;
         var distanceSq = math.dot(diff, diff);
-        if (distanceSq > 0 && distanceSq < visualRangeSq)
+        if (distanceSq < minDistanceSq)
         {
-          if (distanceSq < minDistanceSq)
-          {
-            close += diff * (1 / distanceSq - invMinDistanceSq);
-          }
-          center += other.pos;
-          avgVel += other.vel;
+          close += diff * (1 / math.max(distanceSq, 1e-20f) - invMinDistanceSq);
+        }
+        if (distanceSq < visualRangeSq)
+        {
+          pull += Pull(other, deltaTime);
           neighbours++;
         }
       }
     }
 
-    if (neighbours > 0)
+    if (neighbours > 1)
     {
-      center /= neighbours;
-      avgVel /= neighbours;
-
-      boid.vel += (center - boid.pos) * (cohesionFactor * deltaTime);
-      boid.vel += (avgVel - boid.vel) * (alignmentFactor * deltaTime);
+      boid.vel += (pull - neighbours * Pull(boid, deltaTime)) / (neighbours - 1);
     }
 
     boid.vel += close * (separationFactor * deltaTime);
