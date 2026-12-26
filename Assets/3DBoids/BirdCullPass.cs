@@ -11,7 +11,8 @@ class BirdCullPass : ScriptableRenderPass
     public ComputeShader shader;
     public ComputeBuffer shadowDepth;
     public int clearKernel, cullKernel, argsKernel, groupsX, groupsY;
-    public Matrix4x4 worldToPixel, worldToNear, worldToShadow;
+    public Matrix4x4 worldToPixel, worldToShadow;
+    public Vector4 nearSphere;
     public Vector2 viewSize, depthBias;
     public Vector3 lightDirection;
     public float nearPlane, normalBias, farBias;
@@ -99,9 +100,9 @@ class BirdCullPass : ScriptableRenderPass
         data.rect.SetMinMax(Vector2Int.FloorToInt(min), Vector2Int.CeilToInt(max));
         data.worldToShadow = Matrix4x4.Translate(new Vector3(-data.rect.x, -data.rect.y, 0)) * toAtlas;
 
-        // A bird length around the near map still casts into it
-        float reach = 1 / (1 + birdScale * near.projectionMatrix.m00);
-        data.worldToNear = Matrix4x4.Scale(new Vector3(reach, reach, 1)) * near.projectionMatrix * near.viewMatrix;
+        // URP looks up the near map inside this sphere, birds up to a bird length around it still cast into it
+        data.nearSphere = near.splitData.cullingSphere;
+        data.nearSphere.w = Mathf.Pow(data.nearSphere.w + birdScale, 2);
       }
 
       bool Slice(int cascade, out ShadowSliceData slice)
@@ -128,7 +129,7 @@ class BirdCullPass : ScriptableRenderPass
       cmd.SetComputeMatrixParam(data.shader, "worldToPixel", data.worldToPixel);
       cmd.SetComputeVectorParam(data.shader, "viewSize", data.viewSize);
       cmd.SetComputeFloatParam(data.shader, "nearPlane", data.nearPlane);
-      cmd.SetComputeMatrixParam(data.shader, "worldToNear", data.worldToNear);
+      cmd.SetComputeVectorParam(data.shader, "nearSphere", data.nearSphere);
       cmd.SetComputeMatrixParam(data.shader, "worldToShadow", data.worldToShadow);
       cmd.SetComputeVectorParam(data.shader, "lightDirection", data.lightDirection);
       cmd.SetComputeFloatParam(data.shader, "normalBias", data.normalBias);

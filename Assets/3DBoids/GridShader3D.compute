@@ -215,7 +215,7 @@ bool CoversPixel(float3 c0, float3 c1, float3 c2) {
   return nearest > nearPlane ? covers : farthest > nearPlane;
 }
 
-float4x4 worldToNear;
+float4 nearSphere;
 float4x4 worldToShadow;
 float3 lightDirection;
 float normalBias;
@@ -285,7 +285,9 @@ void CullBirds(uint3 id : SV_DispatchThreadID, uint localID : SV_GroupIndex) {
       }
     }
     if (shadowSize.x > 0) {
-      isNear = all(abs(mul(worldToNear, float4(bird.pos, 1)).xy) < 1);
+      float3 offset = bird.pos - nearSphere.xyz;
+      offset -= lightDirection * max(dot(offset, lightDirection), 0);
+      isNear = dot(offset, offset) < nearSphere.w;
       float3 casts[9];
       [unroll]
       for (corner = 0; corner < 9; corner++) {
