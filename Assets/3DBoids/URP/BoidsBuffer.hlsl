@@ -26,24 +26,17 @@ uint firstTriangle;
 StructuredBuffer<TriangleSlots> triangles;
 
 void BoidVert_float(uint vertexID, float _scale, out float3 v, out float3 n) {
-#ifndef BATCHED_SHADOWS
     if (culled) {
         uint slot = firstTriangle + vertexID / 3;
         vertexID = triangles[slot / 6].ids[slot % 6] * 3 + vertexID % 3;
     }
-#endif
     uint instanceID = vertexID / 9;
     uint corner = vertexID - instanceID * 9;
     Boid boid = boids[instanceID];
     BirdPose pose = GetBirdPose(boid.pos, boid.vel);
     v = BirdCorner(pose, corner) * _scale + boid.pos;
 
-#ifdef BATCHED_SHADOWS
-    float tilt = birdShape[corner].z * (corner < 6 ? pose.wingLift : -pose.wingLift);
-#else
-    float tilt = corner < 3 ? 0 : (corner < 6 ? pose.wingLift : -pose.wingLift);
-#endif
-    float3 normal = pose.up * sqrt(1 - tilt * tilt) - pose.side * tilt;
+    float3 normal = BirdNormal(pose, corner);
 #if SHADERPASS == SHADERPASS_SHADOWCASTER
     float3 viewDir = UNITY_MATRIX_V[2].xyz;
 #else

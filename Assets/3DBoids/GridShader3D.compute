@@ -181,24 +181,6 @@ void SortBoids(uint3 id : SV_DispatchThreadID) {
   InterlockedAdd(gridOffsetBufferIn[nextCell], 1);
 }
 
-RWByteAddressBuffer shadowArgs;
-uint shadowSlices;
-uint shadowArgStride;
-uint birdsPerBatch;
-
-#pragma kernel BuildShadowArgs
-[numthreads(32, 1, 1)]
-void BuildShadowArgs(uint slice : SV_DispatchThreadID) {
-  if (slice >= shadowSlices) return;
-  uint planeSize = gridDimX * gridDimY;
-  uint first = gridOffsetBuffer[(slice * gridDimZ / shadowSlices) * planeSize];
-  uint end = numBoids;
-  if (slice + 1 < shadowSlices) {
-    end = gridOffsetBuffer[((slice + 1) * gridDimZ / shadowSlices) * planeSize];
-  }
-  shadowArgs.Store(slice * shadowArgStride + 4, (end - first + birdsPerBatch - 1) / birdsPerBatch);
-}
-
 #include "BirdShape.hlsl"
 
 RWStructuredBuffer<TriangleSlots> triangles;
@@ -233,22 +215,68 @@ bool CoversPixel(float3 c0, float3 c1, float3 c2) {
   return nearest > nearPlane ? covers : farthest > nearPlane;
 }
 
-groupshared uint groupTriangles;
-groupshared uint groupFirst;
+float4x4 worldToNear;
+float4x4 worldToShadow;
+float3 lightDirection;
+float normalBias;
+float2 depthBias;
+float2 shadowSize;
+RWStructuredBuffer<uint> shadowDepth;
+
+#pragma kernel ClearShadow
+[numthreads(blockSize, 1, 1)]
+void ClearShadow(uint2 texel : SV_DispatchThreadID) {
+  if (texel.x < (uint)shadowSize.x) {
+    shadowDepth[texel.y * (uint)shadowSize.x + texel.x] = 0;
+  }
+}
+
+void DrawShadow(float3 a, float3 b, float3 c) {
+  float2 first = max(ceil(min(a.xy, min(b.xy, c.xy)) - 0.5), 0);
+  float2 last = min(floor(max(a.xy, max(b.xy, c.xy)) - 0.5), shadowSize - 1);
+  b -= a;
+  c -= a;
+  float area = b.x * c.y - b.y * c.x;
+  if (any(first > last) || !(abs(area) > 0)) return;
+
+  float2 toB = float2(c.y, -c.x) * (1 / area);
+  float2 toC = float2(-b.y, b.x) * (1 / area);
+  float2 slope = toB * b.z + toC * c.z;
+  float depth = a.z - depthBias.x - depthBias.y * max(abs(slope.x), abs(slope.y));
+  float2 texel = first;
+  uint texels = (uint)((last.x - first.x + 1) * (last.y - first.y + 1)) & 0xffff;
+  for (uint t = 0; t < texels; t++) {
+    float2 offset = texel + 0.5 - a.xy;
+    float2 weights = float2(dot(offset, toB), dot(offset, toC));
+    if (min(weights.x, weights.y) >= 0 && weights.x + weights.y <= 1) {
+      uint slot = (uint)texel.y * (uint)shadowSize.x + (uint)texel.x;
+      InterlockedMax(shadowDepth[slot], asuint(saturate(depth + dot(offset, slope))));
+    }
+    texel.x++;
+    if (texel.x > last.x) texel = float2(first.x, texel.y + 1);
+  }
+}
+
+groupshared uint2 groupTriangles;
+groupshared uint2 groupFirst;
 
 #pragma kernel CullBirds
 [numthreads(boidBlockSize, 1, 1)]
 void CullBirds(uint3 id : SV_DispatchThreadID, uint localID : SV_GroupIndex) {
   uint i = getBoidIndex(id);
   uint visible = 0;
+  bool isNear = false;
   uint t;
   if (i < numBoids) {
     Boid bird = boids[i];
     BirdPose pose = GetBirdPose(bird.pos, bird.vel);
+    float3 world[9];
     float3 corners[9];
+    uint corner;
     [unroll]
-    for (uint corner = 0; corner < 9; corner++) {
-      corners[corner] = mul(worldToPixel, float4(BirdCorner(pose, corner) * birdScale + bird.pos, 1)).xyw;
+    for (corner = 0; corner < 9; corner++) {
+      world[corner] = BirdCorner(pose, corner) * birdScale + bird.pos;
+      corners[corner] = mul(worldToPixel, float4(world[corner], 1)).xyw;
     }
     [unroll]
     for (t = 0; t < 3; t++) {
@@ -256,27 +284,47 @@ void CullBirds(uint3 id : SV_DispatchThreadID, uint localID : SV_GroupIndex) {
         visible |= 1u << t;
       }
     }
+    if (shadowSize.x > 0) {
+      isNear = all(abs(mul(worldToNear, float4(bird.pos, 1)).xy) < 1);
+      float3 casts[9];
+      [unroll]
+      for (corner = 0; corner < 9; corner++) {
+        float3 normal = BirdNormal(pose, corner);
+        float facing = dot(normal, lightDirection);
+        float inset = (1 - abs(facing)) * (facing < 0 ? -normalBias : normalBias);
+        casts[corner] = mul(worldToShadow, float4(world[corner] + normal * inset, 1)).xyz;
+        casts[corner].z = min(casts[corner].z, 1);
+      }
+      [unroll]
+      for (t = 0; t < 3; t++) {
+        DrawShadow(casts[t * 3], casts[t * 3 + 1], casts[t * 3 + 2]);
+      }
+    }
   }
 
   if (localID == 0) groupTriangles = 0;
   GroupMemoryBarrierWithGroupSync();
-  uint slot = 0;
-  if (visible) {
-    InterlockedAdd(groupTriangles, countbits(visible), slot);
-  }
+  uint2 slot = 0;
+  if (visible) InterlockedAdd(groupTriangles.x, countbits(visible), slot.x);
+  if (isNear) InterlockedAdd(groupTriangles.y, 3, slot.y);
   GroupMemoryBarrierWithGroupSync();
   if (localID == 0) {
-    uint first;
-    InterlockedAdd(triangleCount[0], groupTriangles, first);
+    uint2 first;
+    InterlockedAdd(triangleCount[0], groupTriangles.x, first.x);
+    InterlockedAdd(triangleCount[1], groupTriangles.y, first.y);
     groupFirst = first;
   }
   GroupMemoryBarrierWithGroupSync();
-  slot += groupFirst;
+  slot += groupFirst + uint2(0, numBoids * 3);
   [unroll]
   for (t = 0; t < 3; t++) {
     if (visible & (1u << t)) {
-      triangles[slot / 6].ids[slot % 6] = i * 3 + t;
-      slot++;
+      triangles[slot.x / 6].ids[slot.x % 6] = i * 3 + t;
+      slot.x++;
+    }
+    if (isNear) {
+      triangles[slot.y / 6].ids[slot.y % 6] = i * 3 + t;
+      slot.y++;
     }
   }
 }
@@ -284,11 +332,13 @@ void CullBirds(uint3 id : SV_DispatchThreadID, uint localID : SV_GroupIndex) {
 #pragma kernel BuildBirdArgs
 [numthreads(1, 1, 1)]
 void BuildBirdArgs() {
-  uint left = triangleCount[0];
-  triangleCount[0] = 0;
-  for (uint i = 0; i < birdDraws; i++) {
-    uint count = min(left, trianglesPerDraw);
-    birdArgs.Store(i * birdArgStride, count * 3);
-    left -= count;
+  for (uint list = 0; list < 2; list++) {
+    uint left = triangleCount[list];
+    triangleCount[list] = 0;
+    for (uint i = 0; i < birdDraws; i++) {
+      uint count = min(left, trianglesPerDraw);
+      birdArgs.Store((list * birdDraws + i) * birdArgStride, count * 3);
+      left -= count;
+    }
   }
 }

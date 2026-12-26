@@ -53,6 +53,11 @@ float3 BirdCorner(BirdPose pose, uint corner) {
   return pose.forward * (0.5 - back) + pose.side * (outward * reach) + pose.up * (abs(outward) * lift);
 }
 
+float3 BirdNormal(BirdPose pose, uint corner) {
+  float tilt = birdShape[corner].z * (corner < 6 ? pose.wingLift : -pose.wingLift);
+  return pose.up * sqrt(1 - tilt * tilt) - pose.side * tilt;
+}
+
 struct TriangleSlots {
   uint ids[6];
 };
