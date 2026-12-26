@@ -36,7 +36,7 @@ uint getBoidIndex(uint3 id) {
 #include "../BoidNeighbours.hlsl"
 
 void LimitSpeed(inout Boid boid) {
-  float speed = length(boid.vel);
+  float speed = max(length(boid.vel), 1e-20);
   float clampedSpeed = clamp(speed, minSpeed, maxSpeed);
   boid.vel *= clampedSpeed / speed;
 }

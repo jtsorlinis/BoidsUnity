@@ -504,7 +504,7 @@ public class Main3D : MonoBehaviour
 
   void LimitSpeed(ref Boid3D boid)
   {
-    var speed = math.length(boid.vel);
+    var speed = math.max(math.length(boid.vel), 1e-20f);
     var clampedSpeed = Mathf.Clamp(speed, minSpeed, maxSpeed);
     boid.vel *= clampedSpeed / speed;
   }
