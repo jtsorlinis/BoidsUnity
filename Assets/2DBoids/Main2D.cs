@@ -47,7 +47,7 @@ public class Main2D : MonoBehaviour
   NativeArray<Boid> boidsTemp;
 
   int updateBoidsKernel, generateBoidsKernel;
-  int updateGridKernel, clearGridKernel, sumBlocksKernel, scanSumsKernel, prefixSumKernel, rearrangeBoidsKernel;
+  int updateGridKernel, clearGridKernel, sumBlocksKernel, scanSumsKernel, prefixSumKernel, sortBoidsKernel;
   int clearRasterKernel, rasterizeBoidsKernel;
   int blocks;
   int boidGroupsX, boidGroupsY;
@@ -56,9 +56,10 @@ public class Main2D : MonoBehaviour
 
   ComputeBuffer boidBuffer;
   ComputeBuffer boidBufferOut;
-  ComputeBuffer gridBuffer;
-  ComputeBuffer sortedIndexBuffer;
+  ComputeBuffer cellBuffer;
+  ComputeBuffer cellBufferOut;
   ComputeBuffer gridOffsetBuffer;
+  ComputeBuffer nextOffsetBuffer;
   ComputeBuffer gridOffsetBufferIn;
   ComputeBuffer gridSumsBuffer;
 
@@ -69,6 +70,7 @@ public class Main2D : MonoBehaviour
   float gridCellSize;
   float2 gridEdge;
   bool gridDirty;
+  float nextDeltaTime;
 
   float xBound, yBound;
   RenderTexture rasterTarget;
@@ -121,7 +123,7 @@ public class Main2D : MonoBehaviour
     sumBlocksKernel = gridShader.FindKernel("SumBlocks");
     scanSumsKernel = gridShader.FindKernel("ScanSums");
     prefixSumKernel = gridShader.FindKernel("PrefixSum");
-    rearrangeBoidsKernel = gridShader.FindKernel("RearrangeBoids");
+    sortBoidsKernel = gridShader.FindKernel("SortBoids");
 
     (boidGroupsX, boidGroupsY) = DispatchGroups(numBoids, boidBlockSize);
     boidShader.SetInt("boidStride", boidGroupsX * boidBlockSize);
@@ -184,15 +186,15 @@ public class Main2D : MonoBehaviour
 
     CreateRasterTarget();
 
-    gridBuffer = new ComputeBuffer(numBoids, sizeof(uint));
-    sortedIndexBuffer = new ComputeBuffer(numBoids, 4);
+    cellBuffer = new ComputeBuffer(numBoids, 4);
+    cellBufferOut = new ComputeBuffer(numBoids, 4);
     gridOffsetBuffer = new ComputeBuffer(gridTotalCells, 4);
+    nextOffsetBuffer = new ComputeBuffer(gridTotalCells, 4);
     gridOffsetBufferIn = new ComputeBuffer(gridTotalCells, 4);
     (blockGroupsX, blockGroupsY) = DispatchGroups(gridTotalCells, blockCells);
     blocks = blockGroupsX * blockGroupsY;
     gridSumsBuffer = new ComputeBuffer(blocks, 4);
     gridShader.SetInt("numBoids", numBoids);
-    gridShader.SetBuffer(updateGridKernel, "gridBuffer", gridBuffer);
     gridShader.SetBuffer(updateGridKernel, "gridOffsetBuffer", gridOffsetBufferIn);
 
     gridShader.SetBuffer(clearGridKernel, "gridOffsetBuffer", gridOffsetBufferIn);
@@ -202,25 +204,20 @@ public class Main2D : MonoBehaviour
 
     gridShader.SetBuffer(scanSumsKernel, "gridSumsBuffer", gridSumsBuffer);
 
-    gridShader.SetBuffer(prefixSumKernel, "gridOffsetBuffer", gridOffsetBuffer);
     gridShader.SetBuffer(prefixSumKernel, "gridOffsetBufferIn", gridOffsetBufferIn);
     gridShader.SetBuffer(prefixSumKernel, "gridSumsBufferIn", gridSumsBuffer);
 
-    gridShader.SetBuffer(rearrangeBoidsKernel, "gridBuffer", gridBuffer);
-    gridShader.SetBuffer(rearrangeBoidsKernel, "gridOffsetBuffer", gridOffsetBuffer);
-    gridShader.SetBuffer(rearrangeBoidsKernel, "sortedIndices", sortedIndexBuffer);
+    gridShader.SetBuffer(sortBoidsKernel, "gridOffsetBufferIn", gridOffsetBufferIn);
 
     gridShader.SetFloat("gridInverseCellSize", 1.0f / gridCellSize);
     gridShader.SetInt("gridDimY", gridDimY);
     gridShader.SetInt("gridDimX", gridDimX);
+    gridShader.SetVector("gridEdge", (Vector2)gridEdge);
     gridShader.SetInt("gridTotalCells", gridTotalCells);
     gridShader.SetInt("blocks", blocks);
     gridShader.SetInt("blockGroupsX", blockGroupsX);
 
-    boidShader.SetBuffer(updateBoidsKernel, "gridOffsetBuffer", gridOffsetBuffer);
-    boidShader.SetBuffer(updateBoidsKernel, "sortedIndices", sortedIndexBuffer);
     boidShader.SetBuffer(updateBoidsKernel, "gridOffsetBufferIn", gridOffsetBufferIn);
-    boidShader.SetBuffer(updateBoidsKernel, "gridBuffer", gridBuffer);
     boidShader.SetFloat("gridInverseCellSize", 1.0f / gridCellSize);
     boidShader.SetInt("gridDimY", gridDimY);
     boidShader.SetInt("gridDimX", gridDimX);
@@ -246,26 +243,27 @@ public class Main2D : MonoBehaviour
 
     if (useGpu)
     {
-      boidShader.SetFloat("deltaTime", Time.deltaTime);
-
       if (gridDirty)
       {
+        nextDeltaTime = Time.deltaTime;
+        gridShader.SetFloat("deltaTime", nextDeltaTime);
+
         // Clear indices
         gridShader.Dispatch(clearGridKernel, blockGroupsX, blockGroupsY, 1);
 
-        // Populate grid
+        // Count the boids in each cell and sort them
         gridShader.Dispatch(updateGridKernel, boidGroupsX, boidGroupsY, 1);
+        GenerateOffsets();
+        gridShader.Dispatch(sortBoidsKernel, boidGroupsX, boidGroupsY, 1);
+        SwapBoidBuffers();
         gridDirty = false;
       }
 
-      // Generate Offsets (Prefix Sum)
-      // Sum each block of cells, scan the sums, then scan each block starting from its sum
-      gridShader.Dispatch(sumBlocksKernel, blockGroupsX, blockGroupsY, 1);
-      gridShader.Dispatch(scanSumsKernel, 1, 1, 1);
-      gridShader.Dispatch(prefixSumKernel, blockGroupsX, blockGroupsY, 1);
+      boidShader.SetFloat("deltaTime", nextDeltaTime);
+      nextDeltaTime = Time.deltaTime;
+      boidShader.SetFloat("nextDeltaTime", nextDeltaTime);
 
-      // Sort boid indices by cell
-      gridShader.Dispatch(rearrangeBoidsKernel, boidGroupsX, boidGroupsY, 1);
+      GenerateOffsets();
 
       // Compute boid behaviours (and draw the boids)
       boidShader.Dispatch(updateBoidsKernel, updateGroupsX, updateGroupsY, 1);
@@ -299,20 +297,39 @@ public class Main2D : MonoBehaviour
     }
   }
 
-  // UpdateBoids reads boidBuffer (through sortedIndices) and writes the next boids to boidBufferOut in grid order,
+  // Generate Offsets (Prefix Sum)
+  // Sum each block of cells, scan the sums, then scan each block starting from its sum
+  void GenerateOffsets()
+  {
+    gridShader.Dispatch(sumBlocksKernel, blockGroupsX, blockGroupsY, 1);
+    gridShader.Dispatch(scanSumsKernel, 1, 1, 1);
+    gridShader.Dispatch(prefixSumKernel, blockGroupsX, blockGroupsY, 1);
+  }
+
+  // UpdateBoids reads boidBuffer and writes the next boids to boidBufferOut, both in grid order,
   // then they swap so boidBuffer holds the latest
   void SwapBoidBuffers()
   {
     (boidBuffer, boidBufferOut) = (boidBufferOut, boidBuffer);
+    (cellBuffer, cellBufferOut) = (cellBufferOut, cellBuffer);
+    (gridOffsetBuffer, nextOffsetBuffer) = (nextOffsetBuffer, gridOffsetBuffer);
     BindBoidBuffers();
   }
 
   void BindBoidBuffers()
   {
     gridShader.SetBuffer(updateGridKernel, "boids", boidBuffer);
-    gridShader.SetBuffer(rearrangeBoidsKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(sortBoidsKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(sortBoidsKernel, "sortedBoids", boidBufferOut);
+    gridShader.SetBuffer(sortBoidsKernel, "nextCells", cellBufferOut);
+    gridShader.SetBuffer(sortBoidsKernel, "gridOffsetBuffer", nextOffsetBuffer);
+    gridShader.SetBuffer(prefixSumKernel, "gridOffsetBuffer", nextOffsetBuffer);
     boidShader.SetBuffer(updateBoidsKernel, "boidsIn", boidBuffer);
     boidShader.SetBuffer(updateBoidsKernel, "boidsOut", boidBufferOut);
+    boidShader.SetBuffer(updateBoidsKernel, "cells", cellBuffer);
+    boidShader.SetBuffer(updateBoidsKernel, "nextCells", cellBufferOut);
+    boidShader.SetBuffer(updateBoidsKernel, "gridOffsetBuffer", gridOffsetBuffer);
+    boidShader.SetBuffer(updateBoidsKernel, "nextOffsets", nextOffsetBuffer);
     rasterShader.SetBuffer(rasterizeBoidsKernel, "boids", boidBuffer);
   }
 
@@ -383,7 +400,7 @@ public class Main2D : MonoBehaviour
     float2 close = float2.zero;
     int neighbours = 0;
 
-    int gridCell = GetGridID(boid);
+    int gridCell = GetGridID(boid.pos);
 
     for (int y = gridCell - gridDimX; y <= gridCell + gridDimX; y += gridDimX)
     {
@@ -428,10 +445,10 @@ public class Main2D : MonoBehaviour
     boid.vel -= math.sign(boid.pos) * outside * (turnSpeed * deltaTime);
   }
 
-  int GetGridID(Boid boid)
+  int GetGridID(float2 pos)
   {
-    int gridX = Mathf.FloorToInt(boid.pos.x / gridCellSize * 2 + gridDimX / 2);
-    int gridY = Mathf.FloorToInt(boid.pos.y / gridCellSize + gridDimY / 2);
+    int gridX = Mathf.FloorToInt(pos.x / gridCellSize * 2 + gridDimX / 2);
+    int gridY = Mathf.FloorToInt(pos.y / gridCellSize + gridDimY / 2);
     return (gridDimX * gridY) + gridX;
   }
 
@@ -444,7 +461,7 @@ public class Main2D : MonoBehaviour
   {
     for (int i = 0; i < numBoids; i++)
     {
-      int cell = GetGridID(boids[i]);
+      int cell = GetGridID(boids[i].pos);
       grid[i] = new int2(cell, gridOffsets[cell]);
       gridOffsets[cell]++;
     }
@@ -524,9 +541,10 @@ public class Main2D : MonoBehaviour
 
     boidBuffer.Release();
     boidBufferOut.Release();
-    gridBuffer.Release();
-    sortedIndexBuffer.Release();
+    cellBuffer.Release();
+    cellBufferOut.Release();
     gridOffsetBuffer.Release();
+    nextOffsetBuffer.Release();
     gridOffsetBufferIn.Release();
     gridSumsBuffer.Release();
     ReleaseRasterTarget();

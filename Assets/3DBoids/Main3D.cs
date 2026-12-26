@@ -70,16 +70,17 @@ public class Main3D : MonoBehaviour
   NativeArray<Boid3D> boidsTemp;
 
   int updateBoidsKernel, generateBoidsKernel;
-  int updateGridKernel, clearGridKernel, sumBlocksKernel, scanSumsKernel, prefixSumKernel, rearrangeBoidsKernel;
+  int updateGridKernel, clearGridKernel, sumBlocksKernel, scanSumsKernel, prefixSumKernel, sortBoidsKernel;
   int boidGroupsX, boidGroupsY;
   int blockGroupsX, blockGroupsY;
   int updateGroupsX, updateGroupsY;
 
   ComputeBuffer boidBuffer;
   ComputeBuffer boidBufferOut;
-  ComputeBuffer gridBuffer;
-  ComputeBuffer sortedIndexBuffer;
+  ComputeBuffer cellBuffer;
+  ComputeBuffer cellBufferOut;
   ComputeBuffer gridOffsetBuffer;
+  ComputeBuffer nextOffsetBuffer;
   ComputeBuffer gridOffsetBufferIn;
   ComputeBuffer gridSumsBuffer;
 
@@ -90,6 +91,7 @@ public class Main3D : MonoBehaviour
   float gridCellSize;
   float3 gridEdge;
   bool gridDirty;
+  float nextDeltaTime;
 
   const int cpuLimit = 1 << 16;
   // Highest count the slider offers (about 16M)
@@ -131,7 +133,7 @@ public class Main3D : MonoBehaviour
     sumBlocksKernel = gridShader.FindKernel("SumBlocks");
     scanSumsKernel = gridShader.FindKernel("ScanSums");
     prefixSumKernel = gridShader.FindKernel("PrefixSum");
-    rearrangeBoidsKernel = gridShader.FindKernel("RearrangeBoids");
+    sortBoidsKernel = gridShader.FindKernel("SortBoids");
     cullBirdsKernel = gridShader.FindKernel("CullBirds");
 
     (boidGroupsX, boidGroupsY) = DispatchGroups(numBoids, boidBlockSize);
@@ -210,15 +212,15 @@ public class Main3D : MonoBehaviour
     rp.matProps.SetBuffer("meshNormals", meshNormals);
     rp.matProps.SetInteger("vertCount", vertCount);
 
-    gridBuffer = new ComputeBuffer(numBoids, sizeof(uint));
-    sortedIndexBuffer = new ComputeBuffer(numBoids, 4);
+    cellBuffer = new ComputeBuffer(numBoids, 4);
+    cellBufferOut = new ComputeBuffer(numBoids, 4);
     gridOffsetBuffer = new ComputeBuffer(gridTotalCells, 4);
+    nextOffsetBuffer = new ComputeBuffer(gridTotalCells, 4);
     gridOffsetBufferIn = new ComputeBuffer(gridTotalCells, 4);
     (blockGroupsX, blockGroupsY) = DispatchGroups(gridTotalCells, blockCells);
     blocks = blockGroupsX * blockGroupsY;
     gridSumsBuffer = new ComputeBuffer(blocks, 4);
     gridShader.SetInt("numBoids", numBoids);
-    gridShader.SetBuffer(updateGridKernel, "gridBuffer", gridBuffer);
     gridShader.SetBuffer(updateGridKernel, "gridOffsetBuffer", gridOffsetBufferIn);
 
     gridShader.SetBuffer(clearGridKernel, "gridOffsetBuffer", gridOffsetBufferIn);
@@ -228,26 +230,21 @@ public class Main3D : MonoBehaviour
 
     gridShader.SetBuffer(scanSumsKernel, "gridSumsBuffer", gridSumsBuffer);
 
-    gridShader.SetBuffer(prefixSumKernel, "gridOffsetBuffer", gridOffsetBuffer);
     gridShader.SetBuffer(prefixSumKernel, "gridOffsetBufferIn", gridOffsetBufferIn);
     gridShader.SetBuffer(prefixSumKernel, "gridSumsBufferIn", gridSumsBuffer);
 
-    gridShader.SetBuffer(rearrangeBoidsKernel, "gridBuffer", gridBuffer);
-    gridShader.SetBuffer(rearrangeBoidsKernel, "gridOffsetBuffer", gridOffsetBuffer);
-    gridShader.SetBuffer(rearrangeBoidsKernel, "sortedIndices", sortedIndexBuffer);
+    gridShader.SetBuffer(sortBoidsKernel, "gridOffsetBufferIn", gridOffsetBufferIn);
 
     gridShader.SetFloat("gridInverseCellSize", 1.0f / gridCellSize);
     gridShader.SetInt("gridDimY", gridDimY);
     gridShader.SetInt("gridDimX", gridDimX);
     gridShader.SetInt("gridDimZ", gridDimZ);
+    gridShader.SetVector("gridEdge", (Vector3)gridEdge);
     gridShader.SetInt("gridTotalCells", gridTotalCells);
     gridShader.SetInt("blocks", blocks);
     gridShader.SetInt("blockGroupsX", blockGroupsX);
 
-    boidComputeShader.SetBuffer(updateBoidsKernel, "gridOffsetBuffer", gridOffsetBuffer);
-    boidComputeShader.SetBuffer(updateBoidsKernel, "sortedIndices", sortedIndexBuffer);
     boidComputeShader.SetBuffer(updateBoidsKernel, "gridOffsetBufferIn", gridOffsetBufferIn);
-    boidComputeShader.SetBuffer(updateBoidsKernel, "gridBuffer", gridBuffer);
     boidComputeShader.SetFloat("gridInverseCellSize", 1.0f / gridCellSize);
     boidComputeShader.SetInt("gridDimY", gridDimY);
     boidComputeShader.SetInt("gridDimX", gridDimX);
@@ -277,26 +274,27 @@ public class Main3D : MonoBehaviour
 
     if (useGpu)
     {
-      boidComputeShader.SetFloat("deltaTime", Time.deltaTime);
-
       if (gridDirty)
       {
+        nextDeltaTime = Time.deltaTime;
+        gridShader.SetFloat("deltaTime", nextDeltaTime);
+
         // Clear indices
         gridShader.Dispatch(clearGridKernel, blockGroupsX, blockGroupsY, 1);
 
-        // Populate grid
+        // Count the boids in each cell and sort them
         gridShader.Dispatch(updateGridKernel, boidGroupsX, boidGroupsY, 1);
+        GenerateOffsets();
+        gridShader.Dispatch(sortBoidsKernel, boidGroupsX, boidGroupsY, 1);
+        SwapBoidBuffers();
         gridDirty = false;
       }
 
-      // Generate Offsets (Prefix Sum)
-      // Sum each block of cells, scan the sums, then scan each block starting from its sum
-      gridShader.Dispatch(sumBlocksKernel, blockGroupsX, blockGroupsY, 1);
-      gridShader.Dispatch(scanSumsKernel, 1, 1, 1);
-      gridShader.Dispatch(prefixSumKernel, blockGroupsX, blockGroupsY, 1);
+      boidComputeShader.SetFloat("deltaTime", nextDeltaTime);
+      nextDeltaTime = Time.deltaTime;
+      boidComputeShader.SetFloat("nextDeltaTime", nextDeltaTime);
 
-      // Sort boid indices by cell
-      gridShader.Dispatch(rearrangeBoidsKernel, boidGroupsX, boidGroupsY, 1);
+      GenerateOffsets();
 
       // Compute boid behaviours
       boidComputeShader.Dispatch(updateBoidsKernel, updateGroupsX, updateGroupsY, 1);
@@ -357,18 +355,14 @@ public class Main3D : MonoBehaviour
 
     shadowBounds = new Bounds[shadowSlices];
     var args = new GraphicsBuffer.IndirectDrawIndexedArgs[shadowSlices];
-    // Sorting precedes movement. Allow a full step after limiting speed
-    // and steering, plus the reach of the wings.
-    float dt = Time.maximumDeltaTime;
     float scale = boidMaterial.GetFloat("_Scale");
-    float padding = (maxSpeed + turnSpeed * dt) * dt + Mathf.Abs(scale);
     for (int i = 0; i < shadowSlices; i++)
     {
       args[i].indexCountPerInstance = (uint)indices.Length;
       float z0 = (i * gridDimZ / shadowSlices - gridDimZ / 2) * gridCellSize;
       float z1 = ((i + 1) * gridDimZ / shadowSlices - gridDimZ / 2) * gridCellSize;
       shadowBounds[i] = new Bounds(new Vector3(0, 0, (z0 + z1) * 0.5f),
-        new Vector3(rp.worldBounds.size.x, rp.worldBounds.size.y, z1 - z0 + 2 * padding));
+        new Vector3(rp.worldBounds.size.x, rp.worldBounds.size.y, z1 - z0 + 2 * scale));
     }
     shadowArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
       shadowSlices, GraphicsBuffer.IndirectDrawIndexedArgs.size);
@@ -410,12 +404,10 @@ public class Main3D : MonoBehaviour
 
     buildShadowArgsKernel = gridShader.FindKernel("BuildShadowArgs");
     gridShader.SetBuffer(buildShadowArgsKernel, "shadowArgs", shadowArgs);
-    gridShader.SetBuffer(buildShadowArgsKernel, "gridOffsetBuffer", gridOffsetBuffer);
     gridShader.SetInt("shadowSlices", shadowSlices);
     gridShader.SetInt("shadowArgStride", shadowArgs.stride);
     gridShader.SetInt("birdsPerBatch", birdsPerBatch);
     rp.matProps.SetFloat("_Scale", scale);
-    rp.matProps.SetBuffer("gridOffsets", gridOffsetBuffer);
     rp.matProps.SetInteger("numBoids", numBoids);
     rp.matProps.SetInteger("birdsPerBatch", birdsPerBatch);
   }
@@ -462,20 +454,44 @@ public class Main3D : MonoBehaviour
     }
   }
 
-  // UpdateBoids reads boidBuffer (through sortedIndices) and writes the next boids to boidBufferOut in grid order,
+  // Generate Offsets (Prefix Sum)
+  // Sum each block of cells, scan the sums, then scan each block starting from its sum
+  void GenerateOffsets()
+  {
+    gridShader.Dispatch(sumBlocksKernel, blockGroupsX, blockGroupsY, 1);
+    gridShader.Dispatch(scanSumsKernel, 1, 1, 1);
+    gridShader.Dispatch(prefixSumKernel, blockGroupsX, blockGroupsY, 1);
+  }
+
+  // UpdateBoids reads boidBuffer and writes the next boids to boidBufferOut, both in grid order,
   // then they swap so boidBuffer holds the latest
   void SwapBoidBuffers()
   {
     (boidBuffer, boidBufferOut) = (boidBufferOut, boidBuffer);
+    (cellBuffer, cellBufferOut) = (cellBufferOut, cellBuffer);
+    (gridOffsetBuffer, nextOffsetBuffer) = (nextOffsetBuffer, gridOffsetBuffer);
     BindBoidBuffers();
   }
 
   void BindBoidBuffers()
   {
+    if (shadowArgs != null)
+    {
+      gridShader.SetBuffer(buildShadowArgsKernel, "gridOffsetBuffer", gridOffsetBuffer);
+      rp.matProps.SetBuffer("gridOffsets", gridOffsetBuffer);
+    }
     gridShader.SetBuffer(updateGridKernel, "boids", boidBuffer);
-    gridShader.SetBuffer(rearrangeBoidsKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(sortBoidsKernel, "boids", boidBuffer);
+    gridShader.SetBuffer(sortBoidsKernel, "sortedBoids", boidBufferOut);
+    gridShader.SetBuffer(sortBoidsKernel, "nextCells", cellBufferOut);
+    gridShader.SetBuffer(sortBoidsKernel, "gridOffsetBuffer", nextOffsetBuffer);
+    gridShader.SetBuffer(prefixSumKernel, "gridOffsetBuffer", nextOffsetBuffer);
     boidComputeShader.SetBuffer(updateBoidsKernel, "boidsIn", boidBuffer);
     boidComputeShader.SetBuffer(updateBoidsKernel, "boidsOut", boidBufferOut);
+    boidComputeShader.SetBuffer(updateBoidsKernel, "cells", cellBuffer);
+    boidComputeShader.SetBuffer(updateBoidsKernel, "nextCells", cellBufferOut);
+    boidComputeShader.SetBuffer(updateBoidsKernel, "gridOffsetBuffer", gridOffsetBuffer);
+    boidComputeShader.SetBuffer(updateBoidsKernel, "nextOffsets", nextOffsetBuffer);
     rp.matProps.SetBuffer("boids", boidBuffer);
     // Free until the next step, so the visible triangles go there
     gridShader.SetBuffer(cullBirdsKernel, "boids", boidBuffer);
@@ -496,7 +512,7 @@ public class Main3D : MonoBehaviour
     float3 close = float3.zero;
     int neighbours = 0;
 
-    int gridCell = GetGridID(boid);
+    int gridCell = GetGridID(boid.pos);
     int zStep = gridDimX * gridDimY;
 
     for (int z = gridCell - zStep; z <= gridCell + zStep; z += zStep)
@@ -544,11 +560,11 @@ public class Main3D : MonoBehaviour
     boid.vel -= math.sign(boid.pos) * outside * (turnSpeed * deltaTime);
   }
 
-  int GetGridID(Boid3D boid)
+  int GetGridID(float3 pos)
   {
-    int boidx = Mathf.FloorToInt(boid.pos.x / gridCellSize * 2 + gridDimX / 2);
-    int boidy = Mathf.FloorToInt(boid.pos.y / gridCellSize + gridDimY / 2);
-    int boidz = Mathf.FloorToInt(boid.pos.z / gridCellSize + gridDimZ / 2);
+    int boidx = Mathf.FloorToInt(pos.x / gridCellSize * 2 + gridDimX / 2);
+    int boidy = Mathf.FloorToInt(pos.y / gridCellSize + gridDimY / 2);
+    int boidz = Mathf.FloorToInt(pos.z / gridCellSize + gridDimZ / 2);
     return (gridDimY * gridDimX * boidz) + (gridDimX * boidy) + boidx;
   }
 
@@ -561,7 +577,7 @@ public class Main3D : MonoBehaviour
   {
     for (int i = 0; i < numBoids; i++)
     {
-      int cell = GetGridID(boids[i]);
+      int cell = GetGridID(boids[i].pos);
       grid[i].x = cell;
       grid[i].y = gridOffsets[cell];
       gridOffsets[cell]++;
@@ -644,9 +660,10 @@ public class Main3D : MonoBehaviour
     }
     boidBuffer.Release();
     boidBufferOut.Release();
-    gridBuffer.Release();
-    sortedIndexBuffer.Release();
+    cellBuffer.Release();
+    cellBufferOut.Release();
     gridOffsetBuffer.Release();
+    nextOffsetBuffer.Release();
     gridOffsetBufferIn.Release();
     gridSumsBuffer.Release();
     meshPositions.Release();

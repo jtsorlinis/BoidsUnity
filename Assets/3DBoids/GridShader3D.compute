@@ -4,10 +4,13 @@
 #define blockCells (blockSize * 4)
 
 #define BOIDS_3D
-#define GRID_SORT
 #include "../BoidGrid.hlsl"
 
-RWStructuredBuffer<uint> sortedIndices;
+StructuredBuffer<Boid> boids;
+RWStructuredBuffer<Boid> sortedBoids;
+RWStructuredBuffer<uint> nextCells;
+float deltaTime;
+float3 gridEdge;
 RWStructuredBuffer<uint> gridOffsetBuffer;
 RWStructuredBuffer<uint> gridOffsetBufferIn;
 RWStructuredBuffer<uint> gridSumsBuffer;
@@ -39,10 +42,7 @@ void UpdateGrid(uint3 id : SV_DispatchThreadID) {
     return;
   }
 
-  uint cell = getGridID(boids[i]);
-  uint rank;
-  InterlockedAdd(gridOffsetBuffer[cell], 1, rank);
-  gridBuffer[i] = PackSlot(cell, rank);
+  InterlockedAdd(gridOffsetBuffer[getGridID(boids[i].pos)], 1);
 }
 
 #pragma kernel ClearGrid // ID 1
@@ -59,7 +59,7 @@ void ClearGrid(uint localID : SV_GROUPTHREADID, uint3 groupID : SV_GROUPID) {
 
 groupshared uint4 scanTemp[2][blockSize];
 
-// Exclusive scan of a group's 4 rows of values in row order, total gets their sum
+// Inclusive scan of a group's 4 rows of values in row order, total gets their sum
 uint4 GroupScan(uint4 values, uint localID, out uint total) {
   GroupMemoryBarrierWithGroupSync();
   uint4 inclusive = values;
@@ -76,7 +76,7 @@ uint4 GroupScan(uint4 values, uint localID, out uint total) {
   buf ^= 1;
   uint4 rowTotals = scanTemp[buf][blockSize - 1] + scanTemp[buf][blockSize / 2 - 1];
   total = rowTotals.x + rowTotals.y + rowTotals.z + rowTotals.w;
-  return inclusive - values + uint4(0, rowTotals.x, rowTotals.x + rowTotals.y, total - rowTotals.w);
+  return inclusive + uint4(0, rowTotals.x, rowTotals.x + rowTotals.y, total - rowTotals.w);
 }
 
 groupshared uint sumTemp[blockSize];
@@ -124,7 +124,7 @@ void ScanSums(uint localID : SV_GROUPTHREADID) {
     }
 
     uint total;
-    uint4 offsets = GroupScan(sums, localID, total) + carry;
+    uint4 offsets = GroupScan(sums, localID, total) - sums + carry;
     [unroll]
     for (row = 0; row < 4; row++) {
       uint i = first + row * blockSize + localID;
@@ -150,12 +150,12 @@ void PrefixSum(uint localID : SV_GROUPTHREADID, uint3 groupID : SV_GROUPID) {
   }
 
   uint total;
-  uint4 offsets = GroupScan(counts, localID, total) + gridSumsBufferIn[getBlock(groupID)];
+  uint4 ends = GroupScan(counts, localID, total) + gridSumsBufferIn[getBlock(groupID)];
   [unroll]
   for (row = 0; row < 4; row++) {
     uint cell = getCell(groupID, localID, row);
     if (cell < gridTotalCells) {
-      gridOffsetBuffer[cell] = offsets[row];
+      gridOffsetBuffer[cell] = ends[row];
       if (counts[row] != 0) {
         gridOffsetBufferIn[cell] = 0;
       }
@@ -163,16 +163,22 @@ void PrefixSum(uint localID : SV_GROUPTHREADID, uint3 groupID : SV_GROUPID) {
   }
 }
 
-#pragma kernel RearrangeBoids // ID 5
+#pragma kernel SortBoids // ID 5
 [numthreads(boidBlockSize, 1, 1)]
-void RearrangeBoids(uint3 id : SV_DispatchThreadID) {
+void SortBoids(uint3 id : SV_DispatchThreadID) {
   uint i = getBoidIndex(id);
   if (i >= numBoids) {
     return;
   }
-  
-  uint2 slot = UnpackSlot(i);
-  sortedIndices[gridOffsetBuffer[slot.x] + slot.y] = i;
+
+  Boid boid = boids[i];
+  uint place;
+  InterlockedAdd(gridOffsetBuffer[getGridID(boid.pos)], -1, place);
+  sortedBoids[place - 1] = boid;
+  float3 nextPos = clamp(boid.pos + boid.vel * deltaTime, -gridEdge, gridEdge);
+  uint nextCell = getGridID(nextPos);
+  nextCells[place - 1] = nextCell;
+  InterlockedAdd(gridOffsetBufferIn[nextCell], 1);
 }
 
 RWByteAddressBuffer shadowArgs;

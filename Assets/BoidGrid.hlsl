@@ -4,52 +4,22 @@ uint gridDimY;
 
 #ifdef BOIDS_3D
 uint gridDimZ;
-struct Boid {
-  float3 pos;
-  float3 vel;
-};
+typedef float3 BoidVector;
 #else
-struct Boid {
-  float2 pos;
-  float2 vel;
-};
+typedef float2 BoidVector;
 #endif
 
-uint getGridID(Boid boid) {
-  int x = (int)floor(boid.pos.x * gridInverseCellSize * 2) + (int)(gridDimX / 2);
-  int y = (int)floor(boid.pos.y * gridInverseCellSize) + (int)(gridDimY / 2);
+struct Boid {
+  BoidVector pos;
+  BoidVector vel;
+};
+
+uint getGridID(BoidVector pos) {
+  int x = (int)floor(pos.x * gridInverseCellSize * 2) + (int)(gridDimX / 2);
+  int y = (int)floor(pos.y * gridInverseCellSize) + (int)(gridDimY / 2);
 #ifdef BOIDS_3D
-  int z = (int)floor(boid.pos.z * gridInverseCellSize) + (int)(gridDimZ / 2);
+  int z = (int)floor(pos.z * gridInverseCellSize) + (int)(gridDimZ / 2);
   y += gridDimY * z;
 #endif
   return gridDimX * y + x;
 }
-
-RWStructuredBuffer<uint> gridBuffer;
-static const uint cellBits = 26;
-static const uint cellMask = (1u << cellBits) - 1u;
-static const uint overflowRank = 0xffffffffu >> cellBits;
-
-uint PackSlot(uint cell, uint rank) {
-  return rank >= overflowRank || cell > cellMask
-    ? rank | (overflowRank << cellBits)
-    : cell | (rank << cellBits);
-}
-
-#ifdef GRID_SORT
-StructuredBuffer<Boid> boids;
-
-uint2 UnpackSlot(uint i) {
-  uint slot = gridBuffer[i];
-  uint cell = slot & cellMask;
-  uint rank = slot >> cellBits;
-  [branch]
-  if (rank == overflowRank) {
-    rank = cell;
-    cell = getGridID(boids[i]);
-  }
-  return uint2(cell, rank);
-}
-#else
-#define searchBlockSize 64
-#endif

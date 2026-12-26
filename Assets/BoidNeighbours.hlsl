@@ -1,13 +1,12 @@
-// The index buffer is sorted by cell. Each group visits the same row offsets,
+// The boids are sorted by cell. Each group visits the same row offsets,
 // so threads with overlapping search ranges can share one tile.
+#define searchBlockSize 64
 #ifdef BOIDS_3D
-typedef float3 BoidVector;
 // As big as it goes: past 5,376 bytes of groupshared memory, an RTX 4070 slows down
 #define tileSize 219
 static const uint rowCount = 9;
 static const int zRadius = 1;
 #else
-typedef float2 BoidVector;
 #define tileSize 189
 static const uint rowCount = 3;
 static const int zRadius = 0;
@@ -107,7 +106,7 @@ void MergedBehaviours(inout Boid boid, uint localID) {
   uint longRows = 0;
   uint rowBit = 1;
 
-  uint cell = getGridID(boid);
+  uint cell = getGridID(boid.pos);
   if (localID == 0) firstCell = cell;
   if (localID == searchBlockSize - 1) lastCell = cell;
   GroupMemoryBarrierWithGroupSync();
@@ -129,7 +128,7 @@ void MergedBehaviours(inout Boid boid, uint localID) {
     for (uint s = 0; s < stagePasses; s++) {
       uint k = localID + s * searchBlockSize;
       if (k < tileCount) {
-        StoreTile(k, LoadNeighbour(sortedIndices[tileStart + k]));
+        StoreTile(k, LoadNeighbour(tileStart + k));
       }
     }
     if (localID < 3) {
@@ -176,7 +175,7 @@ void MergedBehaviours(inout Boid boid, uint localID) {
     uint end = gridOffsetBuffer[cell + offset + 3];
     uint j = max(gridOffsetBuffer[cell + offset - 2], gridOffsetBuffer[firstCell + offset - 2] + tileSize);
     for (; j < end; j++) {
-      AddNeighbour(boid.pos, LoadNeighbour(sortedIndices[j]), pull, close, neighbours);
+      AddNeighbour(boid.pos, LoadNeighbour(j), pull, close, neighbours);
     }
   }
 

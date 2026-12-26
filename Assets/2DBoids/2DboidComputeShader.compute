@@ -9,6 +9,7 @@ uniform uint numBoids;
 uniform uint boidStride;
 uniform uint updateGroupsX;
 uniform float deltaTime;
+uniform float nextDeltaTime;
 uniform float maxSpeed;
 uniform float minSpeed;
 uniform float visualRangeSq;
@@ -23,7 +24,9 @@ uniform float yBound;
 uniform float2 gridEdge;
 
 StructuredBuffer<uint> gridOffsetBuffer;
-StructuredBuffer<uint> sortedIndices;
+RWStructuredBuffer<uint> nextOffsets;
+StructuredBuffer<uint> cells;
+RWStructuredBuffer<uint> nextCells;
 RWStructuredBuffer<uint> gridOffsetBufferIn;
 
 uint getBoidIndex(uint3 id) {
@@ -43,6 +46,10 @@ void KeepInBounds(inout Boid boid) {
   boid.vel -= sign(boid.pos) * outside * (turnSpeed * deltaTime);
 }
 
+float2 Move(Boid boid, float deltaTime) {
+  return clamp(boid.pos + boid.vel * deltaTime, -gridEdge, gridEdge);
+}
+
 #pragma kernel UpdateBoids // ID 0
 [numthreads(searchBlockSize, 1, 1)]
 void UpdateBoids(uint3 groupID : SV_GroupID, uint localID : SV_GroupIndex) {
@@ -53,24 +60,29 @@ void UpdateBoids(uint3 groupID : SV_GroupID, uint localID : SV_GroupIndex) {
   // Threads past the last boid still take part in the staging, as copies of the last boid
   uint last = min(first + searchBlockSize, numBoids) - 1;
   uint i = first + localID;
-  Boid boid = boidsIn[sortedIndices[min(i, last)]];
+  Boid boid = boidsIn[min(i, last)];
+  Boid next = boid;
 
-  MergedBehaviours(boid, localID);
-  LimitSpeed(boid);
-  KeepInBounds(boid);
-
-  // Update positions
-  boid.pos = clamp(boid.pos + boid.vel * deltaTime, -gridEdge, gridEdge);
+  MergedBehaviours(next, localID);
+  LimitSpeed(next);
+  KeepInBounds(next);
 
   if (i < numBoids) {
-    boidsOut[i] = boid;
-    uint cell = getGridID(boid);
-    uint rank;
-    InterlockedAdd(gridOffsetBufferIn[cell], 1, rank);
-    gridBuffer[i] = PackSlot(cell, rank);
+    uint cell = cells[i];
+    // Update positions
+    next.pos = Move(next, deltaTime);
+    if (getGridID(next.pos) != cell) {
+      next.pos = Move(boid, deltaTime);
+    }
+    uint place;
+    InterlockedAdd(nextOffsets[cell], -1, place);
+    boidsOut[place - 1] = next;
+    uint nextCell = getGridID(Move(next, nextDeltaTime));
+    nextCells[place - 1] = nextCell;
+    InterlockedAdd(gridOffsetBufferIn[nextCell], 1);
 
     // Drawing here saves a separate pass over every boid
-    RasterizeBoid(boid.pos, boid.vel);
+    RasterizeBoid(next.pos, next.vel);
   }
 }
 
