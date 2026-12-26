@@ -3,24 +3,26 @@
 #ifdef BOIDS_3D
 typedef float3 BoidVector;
 // As big as it goes: past 5,376 bytes of groupshared memory, an RTX 4070 slows down
-#define tileSize 222
+#define tileSize 219
 static const uint rowCount = 9;
 static const int zRadius = 1;
 #else
 typedef float2 BoidVector;
-#define tileSize 192
+#define tileSize 189
 static const uint rowCount = 3;
 static const int zRadius = 0;
 #endif
+#define tileSlots (tileSize + 3)
 #define stagePasses ((tileSize + searchBlockSize - 1) / searchBlockSize)
 static const float farAway = 1e18;
 
 groupshared uint firstCell;
+groupshared uint lastCell;
 groupshared uint rowStart;
 groupshared uint rowEnd;
-groupshared float4 tile[tileSize];
+groupshared float4 tile[tileSlots];
 #ifdef BOIDS_3D
-groupshared float2 tilePullYZ[tileSize];
+groupshared float2 tilePullYZ[tileSlots];
 #endif
 
 struct Neighbour {
@@ -64,16 +66,16 @@ Neighbour LoadTile(uint k) {
   return other;
 }
 
-void AddNeighbour(BoidVector pos, BoidVector otherPos, BoidVector otherPull,
+void AddNeighbour(BoidVector pos, Neighbour other,
                   inout BoidVector pull, inout BoidVector close, inout uint neighbours) {
-  BoidVector diff = pos - otherPos;
+  BoidVector diff = pos - other.pos;
   float distSq = dot(diff, diff);
   bool visible = distSq < visualRangeSq;
   if (distSq < minDistanceSq) {
     close += diff * (1.0 / max(distSq, 1e-20) - invMinDistanceSq);
   }
   if (visible) {
-    pull += otherPull;
+    pull += other.pull;
     neighbours++;
   }
 }
@@ -107,7 +109,9 @@ void MergedBehaviours(inout Boid boid, uint localID) {
 
   uint cell = getGridID(boid);
   if (localID == 0) firstCell = cell;
+  if (localID == searchBlockSize - 1) lastCell = cell;
   GroupMemoryBarrierWithGroupSync();
+  bool sparse = lastCell - firstCell >= gridDimX - 6;
   uint zStep = gridDimX * gridDimY;
   uint rowCell = cell - gridDimX - zRadius * zStep;
   uint start = gridOffsetBuffer[rowCell - 2];
@@ -128,33 +132,33 @@ void MergedBehaviours(inout Boid boid, uint localID) {
         StoreTile(k, LoadNeighbour(sortedIndices[tileStart + k]));
       }
     }
+    if (localID < 3) {
+      Neighbour none;
+      none.pos = farAway;
+      none.pull = 0;
+      StoreTile(tileCount + localID, none);
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    if (row + 1 < rowCount) rowCell += row % 3 == 2 ? zStep - 2 * gridDimX : gridDimX;
+    if (row < rowCount - 1) rowCell += row % 3 == 2 ? zStep - 2 * gridDimX : gridDimX;
     uint nextStart = gridOffsetBuffer[rowCell - 2];
     uint nextEnd = gridOffsetBuffer[rowCell + 3];
 
-    uint j = min(start - tileStart, (uint)tileSize);
-    uint tileEnd = min(end - tileStart, (uint)tileSize);
-    for (; j + 3 < tileEnd; j += 4) {
+    uint tileEnd = min(end - tileStart, tileCount);
+    uint j = min(start - tileStart, tileEnd);
+    [branch]
+    if (sparse) {
+      [loop]
+      for (; (tileEnd - j) & 3; j++) {
+        AddNeighbour(boid.pos, LoadTile(j), pull, close, neighbours);
+      }
+    }
+    uint paddedEnd = j + ((tileEnd - j + 3) & ~3);
+    for (; j != paddedEnd; j += 4) {
       AddNeighbours(boid.pos, LoadTile(j), LoadTile(j + 1), LoadTile(j + 2), LoadTile(j + 3),
                     pull, close, neighbours);
     }
-    // At most three entries remain. Clamp the reads and move missing entries out of range.
-    // When tileEnd is zero, j is also zero. The unsigned subtraction
-    // wraps and the three masked reads stay at indices 0, 1 and 2.
-    uint last = tileEnd - 1;
-    uint j0 = min(j, last);
-    uint j1 = min(j + 1, last);
-    uint j2 = min(j + 2, last);
-    Neighbour o0 = LoadTile(j0);
-    Neighbour o1 = LoadTile(j1);
-    Neighbour o2 = LoadTile(j2);
-    AddNeighbour(boid.pos, j < tileEnd ? o0.pos : farAway, o0.pull, pull, close, neighbours);
-    AddNeighbour(boid.pos, j + 1 < tileEnd ? o1.pos : farAway, o1.pull, pull, close, neighbours);
-    AddNeighbour(boid.pos, j + 2 < tileEnd ? o2.pos : farAway, o2.pull, pull, close, neighbours);
-
-    if (end - tileStart > tileSize) longRows |= rowBit;
+    if (end - tileStart > tileCount) longRows |= rowBit;
     rowBit <<= 1;
     start = nextStart;
     end = nextEnd;
@@ -172,8 +176,7 @@ void MergedBehaviours(inout Boid boid, uint localID) {
     uint end = gridOffsetBuffer[cell + offset + 3];
     uint j = max(gridOffsetBuffer[cell + offset - 2], gridOffsetBuffer[firstCell + offset - 2] + tileSize);
     for (; j < end; j++) {
-      Neighbour other = LoadNeighbour(sortedIndices[j]);
-      AddNeighbour(boid.pos, other.pos, other.pull, pull, close, neighbours);
+      AddNeighbour(boid.pos, LoadNeighbour(sortedIndices[j]), pull, close, neighbours);
     }
   }
 
