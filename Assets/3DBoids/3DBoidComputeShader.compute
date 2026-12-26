@@ -21,6 +21,7 @@ uniform float turnSpeed;
 uniform float xBound;
 uniform float yBound;
 uniform float zBound;
+uniform float3 gridEdge;
 
 StructuredBuffer<uint> gridOffsetBuffer;
 StructuredBuffer<uint> sortedIndices;
@@ -60,7 +61,7 @@ void UpdateBoids(uint3 groupID : SV_GroupID, uint localID : SV_GroupIndex) {
   KeepInBounds(boid);
 
   // Update positions
-  boid.pos += boid.vel * deltaTime;
+  boid.pos = clamp(boid.pos + boid.vel * deltaTime, -gridEdge, gridEdge);
 
   if (i < numBoids) {
     boidsOut[i] = boid;

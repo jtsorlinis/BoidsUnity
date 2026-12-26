@@ -14,6 +14,7 @@ StructuredBuffer<uint> gridSumsBufferIn;
 
 uint gridTotalCells;
 uint blocks;
+uint blockGroupsX;
 uint numBoids;
 uint boidStride;
 
@@ -21,8 +22,12 @@ uint getBoidIndex(uint3 id) {
   return id.y * boidStride + id.x;
 }
 
-uint getCell(uint groupID, uint localID, uint row) {
-  return groupID * blockCells + row * blockSize + localID;
+uint getBlock(uint3 groupID) {
+  return groupID.y * blockGroupsX + groupID.x;
+}
+
+uint getCell(uint3 groupID, uint localID, uint row) {
+  return getBlock(groupID) * blockCells + row * blockSize + localID;
 }
 
 #pragma kernel UpdateGrid // ID 0
@@ -41,7 +46,7 @@ void UpdateGrid(uint3 id : SV_DispatchThreadID) {
 
 #pragma kernel ClearGrid // ID 1
 [numthreads(blockSize, 1, 1)]
-void ClearGrid(uint localID : SV_GROUPTHREADID, uint groupID : SV_GROUPID) {
+void ClearGrid(uint localID : SV_GROUPTHREADID, uint3 groupID : SV_GROUPID) {
   [unroll]
   for (uint row = 0; row < 4; row++) {
     uint cell = getCell(groupID, localID, row);
@@ -76,7 +81,7 @@ uint4 GroupScan(uint4 values, uint localID, out uint total) {
 groupshared uint sumTemp[blockSize];
 #pragma kernel SumBlocks // ID 2
 [numthreads(blockSize, 1, 1)]
-void SumBlocks(uint localID : SV_GROUPTHREADID, uint groupID : SV_GROUPID) {
+void SumBlocks(uint localID : SV_GROUPTHREADID, uint3 groupID : SV_GROUPID) {
   uint sum = 0;
   [unroll]
   for (uint row = 0; row < 4; row++) {
@@ -97,7 +102,7 @@ void SumBlocks(uint localID : SV_GROUPTHREADID, uint groupID : SV_GROUPID) {
   }
 
   if (localID == 0) {
-    gridSumsBuffer[groupID] = sumTemp[0];
+    gridSumsBuffer[getBlock(groupID)] = sumTemp[0];
   }
 }
 
@@ -132,7 +137,7 @@ void ScanSums(uint localID : SV_GROUPTHREADID) {
 
 #pragma kernel PrefixSum // ID 4
 [numthreads(blockSize, 1, 1)]
-void PrefixSum(uint localID : SV_GROUPTHREADID, uint groupID : SV_GROUPID) {
+void PrefixSum(uint localID : SV_GROUPTHREADID, uint3 groupID : SV_GROUPID) {
   uint4 counts = 0;
   uint row;
   [unroll]
@@ -144,7 +149,7 @@ void PrefixSum(uint localID : SV_GROUPTHREADID, uint groupID : SV_GROUPID) {
   }
 
   uint total;
-  uint4 offsets = GroupScan(counts, localID, total) + gridSumsBufferIn[groupID];
+  uint4 offsets = GroupScan(counts, localID, total) + gridSumsBufferIn[getBlock(groupID)];
   [unroll]
   for (row = 0; row < 4; row++) {
     uint cell = getCell(groupID, localID, row);
