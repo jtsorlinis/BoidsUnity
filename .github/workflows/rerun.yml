@@ -1,0 +1,43 @@
+# Reruns the failed jobs of a native build up to three times. Mostly for macOS: when GitHub has no free Mac for
+# 15 minutes it cancels that job, and the release is skipped.
+name: Rerun failed native builds
+
+on:
+  workflow_run:
+    workflows: [Native builds]
+    types: [completed]
+    branches: [master]
+
+jobs:
+  rerun:
+    # Only after the first attempt, since this job waits for the ones it starts
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+    steps:
+      - name: Rerun until it passes
+        run: |
+          for try in 1 2 3; do
+            # Rerunning an older build would cancel a newer one, they share a concurrency group
+            newest=$(gh run list --workflow build.yml --branch master --limit 1 --json databaseId --jq '.[0].databaseId')
+            if [[ "$newest" != "$RUN_ID" ]]; then
+              echo "A newer build has started, leaving this one"
+              exit 0
+            fi
+
+            echo "Rerun $try"
+            gh run rerun "$RUN_ID" --failed
+            sleep 60
+            until [[ "$(gh run view "$RUN_ID" --json status --jq .status)" == completed ]]; do sleep 60; done
+
+            conclusion=$(gh run view "$RUN_ID" --json conclusion --jq .conclusion)
+            echo "Finished: $conclusion"
+            if [[ "$conclusion" != failure ]]; then exit 0; fi
+          done
+          echo "Still failing after three reruns"
+          exit 1
