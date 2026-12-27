@@ -12,6 +12,7 @@
     --control-hover: rgb(62, 63, 72);
     --selected: rgb(94, 95, 105);
     --track: rgb(70, 71, 81);
+    --track-locked: rgb(38, 39, 46);
     --accent: rgb(10, 132, 255);
     --accent-hover: rgb(42, 150, 255);
     --callout: rgb(21, 38, 62);
@@ -186,6 +187,16 @@
 .card .boid-slider .unity-base-slider__fill {
     border-radius: 2px;
     background-color: var(--accent);
+}
+
+.card .boid-slider__locked {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    border-top-right-radius: 2px;
+    border-bottom-right-radius: 2px;
+    background-color: var(--track-locked);
 }
 
 .card .boid-slider .unity-base-slider__dragger {

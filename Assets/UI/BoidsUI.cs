@@ -25,7 +25,7 @@ public class BoidsUI : MonoBehaviour
   static readonly bool[] gpuTried = new bool[2];
   static readonly bool[] calloutDismissed = new bool[2];
 
-  VisualElement card, fpsBadge, gpuCallout;
+  VisualElement card, fpsBadge, gpuCallout, lockedRange;
   Label fpsLabel, countLabel, minLabel, maxLabel, calloutText;
   Button view2D, view3D, cpuButton, gpuButton;
   Slider slider;
@@ -80,8 +80,19 @@ public class BoidsUI : MonoBehaviour
     };
     slider.fill = true;
     slider.lowValue = minExponent;
+    // The end of the track the CPU can't reach
+    lockedRange = new VisualElement();
+    lockedRange.AddToClassList("boid-slider__locked");
+    slider.Q(className: Slider.trackerUssClassName).Add(lockedRange);
     slider.RegisterValueChangedCallback(evt =>
     {
+      // Hold the handle at the CPU limit, however far past it the pointer goes
+      float maxExponent = Log2(maxBoids);
+      if (evt.newValue > maxExponent)
+      {
+        slider.SetValueWithoutNotify(maxExponent);
+      }
+
       // The slider moves smoothly but only whole boid counts restart the sim
       int count = CountFor(evt.newValue);
       if (count != numBoids)
@@ -194,21 +205,19 @@ public class BoidsUI : MonoBehaviour
       return;
     }
 
-    // Leave the handle alone while it already shows this count (e.g. mid drag), and order the
-    // range and value updates so the slider never clamps (and fires a change) mid-update
+    // The range is the GPU's in both modes, so a count keeps its place on the slider
     float maxExponent = Log2(maxBoids);
-    float exponent = Mathf.Clamp(Log2(numBoids), minExponent, maxExponent);
-    bool syncValue = slider.value > maxExponent || CountFor(slider.value) != numBoids;
-    slider.highValue = Mathf.Max(slider.highValue, maxExponent);
-    if (syncValue)
+    slider.highValue = Log2(gpuMaxBoids);
+    lockedRange.style.left = Length.Percent(100 * Mathf.InverseLerp(slider.lowValue, slider.highValue, maxExponent));
+    // Leave the handle alone while it already shows this count (e.g. mid drag)
+    if (slider.value > maxExponent || CountFor(slider.value) != numBoids)
     {
-      slider.SetValueWithoutNotify(exponent);
+      slider.SetValueWithoutNotify(Mathf.Clamp(Log2(numBoids), minExponent, maxExponent));
     }
-    slider.highValue = maxExponent;
 
     countLabel.text = Format(numBoids);
     minLabel.text = Format(1 << minExponent);
-    maxLabel.text = Format(maxBoids);
+    maxLabel.text = Format(gpuMaxBoids);
     view2D.EnableInClassList("segment--selected", !is3D);
     view3D.EnableInClassList("segment--selected", is3D);
     cpuButton.EnableInClassList("segment--selected", !useGpu);
