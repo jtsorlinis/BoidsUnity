@@ -42,13 +42,7 @@ public class Main3D : MonoBehaviour
   [SerializeField] ComputeShader boidComputeShader;
   [SerializeField] ComputeShader gridShader;
   [SerializeField] Material boidMaterial;
-  // Draws the boids as birds rather than triangles
-  Material birdMaterial;
-  // On to begin with, like the UI's switch
-  bool birds = true;
   RenderParams rp;
-  Mesh triangleMesh;
-  GraphicsBuffer meshPositions, meshNormals;
   Material shadowMaterial;
   BirdCullPass cullPass;
   bool computeShadows;
@@ -100,8 +94,6 @@ public class Main3D : MonoBehaviour
     ui.SetGpu(useGpu);
     ui.NumBoidsChanged += SetNumBoids;
     ui.GpuChanged += SetGpu;
-    ui.BirdsChanged += SetBirds;
-    triangleMesh = Meshes.MakeTriangle();
   }
 
   // Start is called before the first frame update
@@ -197,17 +189,6 @@ public class Main3D : MonoBehaviour
     rp.shadowCastingMode = ShadowCastingMode.On;
     rp.receiveShadows = true;
     rp.worldBounds = new Bounds(Vector3.zero, 2 * new Vector3(xBound + 1, yBound + 1, zBound + 1));
-    birdMaterial = new Material(boidMaterial);
-    birdMaterial.EnableKeyword("_BIRDS");
-
-    int vertCount = triangleMesh.vertexCount;
-    meshPositions = new GraphicsBuffer(GraphicsBuffer.Target.Structured, vertCount, 3 * sizeof(float));
-    meshPositions.SetData(triangleMesh.vertices);
-    meshNormals = new GraphicsBuffer(GraphicsBuffer.Target.Structured, vertCount, 3 * sizeof(float));
-    meshNormals.SetData(triangleMesh.normals);
-    rp.matProps.SetBuffer("meshPositions", meshPositions);
-    rp.matProps.SetBuffer("meshNormals", meshNormals);
-    rp.matProps.SetInteger("vertCount", vertCount);
 
     cellBuffer = new ComputeBuffer(numBoids, 4);
     cellBufferOut = new ComputeBuffer(numBoids, 4);
@@ -320,8 +301,7 @@ public class Main3D : MonoBehaviour
     }
 
     var draw = rp;
-    draw.material = birds ? birdMaterial : boidMaterial;
-    if (birds && useGpu && cullPass != null)
+    if (useGpu && cullPass != null)
     {
       draw.shadowCastingMode = ShadowCastingMode.Off;
       DrawListedTriangles(draw, 0);
@@ -336,7 +316,7 @@ public class Main3D : MonoBehaviour
       }
     }
     draw.matProps.SetInteger("culled", 0);
-    Graphics.RenderPrimitives(draw, MeshTopology.Triangles, numBoids * (birds ? trianglesPerBird * 3 : triangleMesh.vertexCount));
+    Graphics.RenderPrimitives(draw, MeshTopology.Triangles, numBoids * trianglesPerBird * 3);
   }
 
   void DrawListedTriangles(RenderParams draw, int list)
@@ -407,7 +387,7 @@ public class Main3D : MonoBehaviour
   // Most birds are smaller than a pixel: BirdCullPass lists the triangles that cover a pixel centre in the view about to be drawn
   void CullBirds(ScriptableRenderContext context, Camera cam)
   {
-    if (!birds || !useGpu || cullPass == null)
+    if (!useGpu || cullPass == null)
     {
       return;
     }
@@ -566,11 +546,6 @@ public class Main3D : MonoBehaviour
     pendingNumBoids = count;
   }
 
-  void SetBirds(bool enabled)
-  {
-    birds = enabled;
-  }
-
   void SetGpu(bool gpu)
   {
     useGpu = gpu;
@@ -621,8 +596,6 @@ public class Main3D : MonoBehaviour
     nextOffsetBuffer.Release();
     gridOffsetBufferIn.Release();
     gridSumsBuffer.Release();
-    meshPositions.Release();
-    meshNormals.Release();
     birdArgs?.Release();
     triangleCount?.Release();
     cullPass?.Release();
@@ -631,6 +604,5 @@ public class Main3D : MonoBehaviour
     cullPass = null;
     Destroy(shadowMaterial);
     Destroy(triangleBatch);
-    Destroy(birdMaterial);
   }
 }
