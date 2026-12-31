@@ -105,7 +105,11 @@ public class Main3D : MonoBehaviour
     // URP fits its shadow cascades around the camera out to the shadow distance: far enough to cover the flock from the start
     var pipeline = (UniversalRenderPipelineAsset)GraphicsSettings.currentRenderPipeline;
     pipeline.shadowDistance = spaceBounds * 6.5f;
-    pipeline.mainLightShadowmapResolution = 16384;
+    // The hardware draws the shadows of fewer birds faster, and a phone may not be able to bind a buffer as large as the map
+    computeShadows = numBoids > 3 << 20 && SystemInfo.usesReversedZBuffer && !Application.isMobilePlatform;
+    // CullBirds is faster with a smaller map. The near cascade shrinks with it, so its shadows stay as sharp
+    pipeline.mainLightShadowmapResolution = computeShadows ? 9216 : 16384;
+    pipeline.cascade2Split = computeShadows ? 0.05625f : 0.1f;
     floorPlane.localScale = new Vector3(spaceBounds / 2.5f, 1, spaceBounds / 2.5f);
     floorPlane.position = new Vector3(0, -spaceBounds - 1f, 0);
     xBound = 2 * spaceBounds - edgeMargin;
@@ -369,8 +373,6 @@ public class Main3D : MonoBehaviour
     float scale = boidMaterial.GetFloat("_Scale");
     gridShader.SetFloat("birdScale", scale);
 
-    // The hardware draws the shadows of fewer birds faster, and a phone may not be able to bind a buffer as large as the map
-    computeShadows = numBoids > 3 << 20 && SystemInfo.usesReversedZBuffer && !Application.isMobilePlatform;
     cullPass = new BirdCullPass(gridShader, boidGroupsX, boidGroupsY, rp.worldBounds, scale, computeShadows);
   }
 
